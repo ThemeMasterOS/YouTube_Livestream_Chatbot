@@ -193,20 +193,18 @@ _THEMEMASTERCHAT_NETWORK_NAMES = {
 
 # Restore-loop guard: if a freshly restored ThemeMasterChat dies again within this many
 # seconds, it counts as a "rapid death". Once ThemeMasterChat raises NoContents or hits
-# THEMEMASTERCHAT_MAX_RAPID_DEATHS, videos.list is asked whether the stream is still live
-# before the bot either retries ThemeMasterChat or stops the listener (v0.3.4.0).
+# THEMEMASTERCHAT_MAX_RAPID_DEATHS, the bot makes ONE liveChatMessages.list probe
+# (5 quota units, no polling) to ask YouTube whether the live chat is still readable (v0.3.4.1).
 THEMEMASTERCHAT_RAPID_DEATH_WINDOW = 30
 THEMEMASTERCHAT_MAX_RAPID_DEATHS = 3
 
-# v0.3.4.0: at most one videos.list status check per stream per minute. Repeated
-# NoContents/rapid deaths must not hammer the API quota.
-THEMEMASTERCHAT_STATUS_CHECK_COOLDOWN = 60
-
-# v0.3.4.0: when videos.list cannot confirm the status, ThemeMasterChat is retried.
-# After this many consecutive failed recovery attempts with the status still
-# unconfirmed, the listener stops and the stream is removed instead of looping.
-THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES = 3
-THEMEMASTERCHAT_UNCONFIRMED_RETRY_DELAY = 10   # seconds between those bounded retries
+# v0.3.4.1: probe -> restore cycles. A cycle fails when the probe cannot confirm the
+# chat, ThemeMasterChat cannot be restored, or the restored chat dies again within the
+# rapid-death window. After this many failed cycles the listener escalates to the classic
+# API polling fallback. The delays (seconds) space the probes out: 10, 30, then 60 each,
+# so a flapping chat can never hammer the quota (5 units per probe).
+THEMEMASTERCHAT_MAX_PROBE_CYCLES = 3
+THEMEMASTERCHAT_PROBE_RETRY_DELAYS = [10, 30, 60]
 _THEMEMASTERCHAT_UNAVAILABLE_NAMES = {"InvalidVideoIdException", "VideoInfoParseError", "PatternUnmatchError"}
 
 
@@ -1889,7 +1887,7 @@ CHANNEL_UI_JS = r"""
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.4.0"
+BOT_VERSION = "0.3.4.1"
 BOT_STARTED_AT = time.time()
 DASHBOARD_PAGES = ("home", "commands", "leaderboard", "logs", "channels", "live", "moderation", "themes")
 
@@ -4026,74 +4024,58 @@ def getLiveChatId(LIVE_STREAM_ID, stream_name="?", generation=None):
     return liveChatId
 
 
-# --- v0.3.4.0: stream-status verification ------------------------------------
-# ThemeMasterChat can stop with NoContents (an empty chat stream) or keep dying
-# right after a restore even though the broadcast is still live. Ask videos.list
-# before deciding whether the stream ended or ThemeMasterChat should be retried.
-# Only a definitive end (actualEndTime, or a finished broadcast reported as
-# "none") counts as ended; missing/inaccessible videos, quota/network errors and
-# malformed responses are "unknown" so a single failed check can never remove a
-# live stream.
-STREAM_STATUS_LIVE = "live"
-STREAM_STATUS_ENDED = "ended"
-STREAM_STATUS_UNKNOWN = "unknown"
+# --- v0.3.4.1: one-shot live-chat probe -----------------------------------------
+# ThemeMasterChat can stop with NoContents (an empty chat stream) or keep dying right
+# after a restore even though the chat is still readable. One liveChatMessages.list call
+# answers that: success means the chat is live (restore ThemeMasterChat), a "chat is gone"
+# error means the stream ended, and anything else is "unknown" and never stops a listener.
+PROBE_LIVE = "live"
+PROBE_ENDED = "ended"
+PROBE_UNKNOWN = "unknown"
+PROBE_QUOTA = "quota"
 
 
-def _classify_video_status(item):
-    """Classify one videos.list item. None (video not returned) is unknown, not ended."""
-    if not isinstance(item, dict):
-        return STREAM_STATUS_UNKNOWN
-    snippet = item.get("snippet") or {}
-    live_details = item.get("liveStreamingDetails") or {}
-    if live_details.get("actualEndTime"):
-        return STREAM_STATUS_ENDED
-    live_state = snippet.get("liveBroadcastContent")
-    if live_state in ("live", "upcoming"):
-        return STREAM_STATUS_LIVE
-    if live_state == "none" and live_details.get("actualStartTime"):
-        # A broadcast that YouTube no longer marks live, but which did start:
-        # it has finished (actualEndTime can lag by a few seconds).
-        return STREAM_STATUS_ENDED
-    return STREAM_STATUS_UNKNOWN
-
-
-def get_stream_live_status(video_id, stream_name="?"):
+def probe_live_chat_once(live_chat_id):
     """
-    v0.3.4.0: ask videos.list whether a broadcast is still live.
+    v0.3.4.1: ONE liveChatMessages.list call (5 quota units, no page token, no
+    polling) asking YouTube whether the live chat can still be read.
 
-    Returns "live", "ended" or "unknown". "unknown" covers every case where
-    the answer is not definitive (missing/inaccessible video, quota exhaustion,
-    network failure, malformed response), so callers must never treat it as
-    an ended stream.
+    Clients are tried in the API-fallback order (Backup 1 -> Backup 2 -> Main) and
+    clients that are out of quota are skipped. maxResults is deliberately not set:
+    YouTube only accepts 200-2000 there, and the quota cost is the same.
+
+    Returns (status, detail):
+      * PROBE_LIVE    - the call succeeded (detail = client name).
+      * PROBE_ENDED   - YouTube says the chat is gone: liveChatEnded, liveChatDisabled
+                        or liveChatNotFound (detail = readable reason).
+      * PROBE_QUOTA   - every API client is out of quota.
+      * PROBE_UNKNOWN - anything else (5xx, network error, other 404, malformed response).
+    Only PROBE_ENDED may ever stop a listener.
     """
-    try:
-        response = call_with_quota_failover(
-            lambda yt: yt.videos().list(
-                part="snippet,liveStreamingDetails",
-                id=video_id,
-            ).execute(),
-            purpose="stream status verification",
-        )
-    except AllQuotasExhausted:
-        add_log(f"Could not verify '{stream_name}' ({video_id}): all API quotas are exhausted.")
-        return STREAM_STATUS_UNKNOWN
-    except Exception as e:
-        add_log(f"Could not verify '{stream_name}' ({video_id}) with videos.list: {e}")
-        return STREAM_STATUS_UNKNOWN
-
-    if not isinstance(response, dict):
-        add_log(f"Could not verify '{stream_name}' ({video_id}): videos.list returned a malformed response.")
-        return STREAM_STATUS_UNKNOWN
-
-    items = response.get("items")
-    if not isinstance(items, list) or not items:
-        add_log(f"Could not verify '{stream_name}' ({video_id}): videos.list returned no video (unavailable or deleted).")
-        return STREAM_STATUS_UNKNOWN
-
-    status = _classify_video_status(items[0])
-    if status == STREAM_STATUS_UNKNOWN:
-        add_log(f"Could not verify '{stream_name}' ({video_id}): videos.list returned no definitive live/ended state.")
-    return status
+    for client in reader_chain():
+        name = _client_name(client)
+        if _quota_is_exhausted(name):
+            continue
+        try:
+            response = client.liveChatMessages().list(
+                liveChatId=live_chat_id,
+                part="snippet",
+            ).execute()
+        except HttpError as e:
+            if is_quota_exceeded_error(e):
+                if _mark_quota_exhausted(name):
+                    add_log(f"{name} quota exceeded during the live chat probe. Trying the next API client...")
+                continue
+            gone = chat_gone_description(e)
+            if gone:
+                return PROBE_ENDED, gone
+            return PROBE_UNKNOWN, f"{name}: {e}"
+        except Exception as e:
+            return PROBE_UNKNOWN, f"{name}: {e}"
+        if not isinstance(response, dict):
+            return PROBE_UNKNOWN, f"{name}: malformed response"
+        return PROBE_LIVE, name
+    return PROBE_QUOTA, "all API clients are out of quota"
 
 
 def sendReplyToLiveChat(liveChatId, message, stream_name="?"):
@@ -5083,88 +5065,98 @@ def listen_to_stream(stream_id, stream_name, stop_flag, generation):
         _finish_self_stopped(stream_id, generation)
 
 
-def _handle_confirmed_stream_end(video_id, stream_name):
+def _mon_note_listener_ended(video_id):
     """
-    v0.3.4.0: videos.list definitively says the broadcast ended.
+    v0.3.4.1: a listener that removes its own auto-managed record tells the channel
+    monitor the broadcast ended. Otherwise the monitor would see an auto-added stream
+    missing from the Live list and misreport it as a manual removal from the Live tab.
+    Does not log and does not touch the Live list (the listener already did).
+    """
+    with _mon_lock:
+        rec = _mon_videos.get(video_id)
+        if rec is not None and rec.get("state") == "tracked":
+            rec["state"] = "ended"
+            rec["ended_at"] = time.time()
+            rec.pop("next_check", None)
 
-    Auto-managed entries (streams_config.json "auto": true) are removed from
-    the Live list. Manual entries are kept there, with only their listener
-    stopped. Called from the listener thread, so the record is removed without
-    calling stop_stream_listener(): this thread's finally-cleanup stops it.
+
+def _handle_confirmed_stream_end(video_id, stream_name, reason):
+    """
+    v0.3.4.1: YouTube says the live chat is gone (liveChatEnded, liveChatDisabled,
+    liveChatNotFound), so the broadcast is treated as ended. `reason` is the text
+    that goes into the log.
+
+    Auto-managed entries (streams_config.json "auto": true) are removed from the
+    Live list. Manual entries are kept there, with only their listener stopped.
+    Called from the listener thread, so the record is removed without calling
+    stop_stream_listener(): this thread's finally-cleanup stops it.
     """
     streams = load_streams()
     entry = streams.get(video_id)
     label = (entry.get("label") if isinstance(entry, dict) else "") or stream_name
     if isinstance(entry, dict) and entry.get("auto"):
+        _mon_note_listener_ended(video_id)  # first, so the monitor never sees a "removed" tracked stream
         _remove_stream_record(streams, video_id, stop_listener=False)
         save_streams(streams)
-        add_log(f"🔴 '{label}' ({video_id}) has ended (confirmed by videos.list). Listener stopped and removed from the Live list.")
+        add_log(f"🔴 '{label}' ({video_id}) has ended ({reason}). Listener stopped and removed from the Live list.")
     elif isinstance(entry, dict):
-        add_log(f"🔴 '{label}' ({video_id}) has ended (confirmed by videos.list). Listener stopped; kept in the Live list.")
+        add_log(f"🔴 '{label}' ({video_id}) has ended ({reason}). Listener stopped; kept in the Live list.")
     else:
-        add_log(f"🔴 '{label}' ({video_id}) has ended (confirmed by videos.list). Listener stopped; no saved Live-list entry to update.")
+        add_log(f"🔴 '{label}' ({video_id}) has ended ({reason}). Listener stopped; no saved Live-list entry to update.")
 
 
-def _handle_unconfirmed_recovery_limit(video_id, stream_name):
+def _probe_and_restore(stream_id, stream_name, live_chat_id, stop_flag, cycles_so_far=0):
     """
-    v0.3.4.0: three consecutive ThemeMasterChat recovery attempts failed while
-    videos.list still could not confirm live/ended. Stop the listener and remove
-    the stream from the Live list (auto-managed or manual). This is NOT an
-    ended-stream confirmation, and the log deliberately says so.
+    v0.3.4.1: probe the live chat once (liveChatMessages.list), then restore
+    ThemeMasterChat if the chat is still live. Bounded: it never loops forever.
+
+    Returns (outcome, chat, cycles, detail):
+      * "restored"  - chat is a live ThemeMasterChat object.
+      * "ended"     - YouTube says the chat is gone (detail = reason).
+      * "quota"     - every API client is out of quota.
+      * "exhausted" - THEMEMASTERCHAT_MAX_PROBE_CYCLES failed cycles in a row.
+      * "cancelled" - the stream was removed while waiting or queued.
+    `cycles` is the running count of failed cycles (0..MAX_PROBE_CYCLES). A failed
+    cycle is a probe that could not confirm the chat, or a restore that failed.
+    The wait before each re-probe grows (THEMEMASTERCHAT_PROBE_RETRY_DELAYS).
     """
-    streams = load_streams()
-    entry = streams.get(video_id)
-    label = (entry.get("label") if isinstance(entry, dict) else "") or stream_name
-    existed, _ = _remove_stream_record(streams, video_id, stop_listener=False)
-    if existed:
-        save_streams(streams)
-    action = "removed from the Live list" if existed else "no saved Live-list entry to remove"
-    add_log(
-        f"🔴 '{label}' ({video_id}) listener stopped and {action} after "
-        f"{THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES} consecutive recovery failures; "
-        "the stream status could not be confirmed (not an ended-stream confirmation)."
-    )
-
-
-def _recover_thememasterchat_unconfirmed(stream_id, stream_name, stop_flag, failures_so_far=0):
-    """
-    v0.3.4.0: retry ThemeMasterChat when videos.list could not confirm whether
-    the stream is live or ended.
-
-    Returns (chat, failures, cancelled):
-      * chat is a live ThemeMasterChat object, or None if every attempt failed.
-      * failures is the running count of failed attempts (0..MAX_UNCONFIRMED_RECOVERIES).
-      * cancelled is True when the stream was stopped while retrying.
-
-    The loop is deliberately bounded. It never enters API fallback, so an
-    unconfirmed status cannot leave the listener in an infinite recovery loop.
-    """
-    failures = max(0, min(failures_so_far, THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES))
-    while failures < THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES:
+    cycles = max(0, cycles_so_far)
+    while cycles < THEMEMASTERCHAT_MAX_PROBE_CYCLES:
         if stop_flag.is_set():
-            return None, failures, True
-        attempt = failures + 1
-        add_log(
-            f"Recovery attempt {attempt}/{THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES} for "
-            f"'{stream_name}' ({stream_id}) — stream status is still unconfirmed..."
-        )
+            return "cancelled", None, cycles, None
+        if cycles > 0:
+            delay = THEMEMASTERCHAT_PROBE_RETRY_DELAYS[min(cycles - 1, len(THEMEMASTERCHAT_PROBE_RETRY_DELAYS) - 1)]
+            add_log(f"Waiting {delay}s before probing '{stream_name}' again (cycle {cycles + 1}/{THEMEMASTERCHAT_MAX_PROBE_CYCLES})...")
+            if _stop_wait(stop_flag, delay):
+                return "cancelled", None, cycles, None
+
+        add_log(f"🔎 Probing '{stream_name}' ({stream_id}) with one liveChatMessages.list call...")
+        status, detail = probe_live_chat_once(live_chat_id)
+
+        if status == PROBE_ENDED:
+            return "ended", None, cycles, detail
+        if status == PROBE_QUOTA:
+            return "quota", None, cycles, detail
+        if status == PROBE_UNKNOWN:
+            cycles += 1
+            add_log(f"The live chat probe for '{stream_name}' could not confirm the chat ({detail}) — failed cycle {cycles}/{THEMEMASTERCHAT_MAX_PROBE_CYCLES}.")
+            continue
+
+        add_log(f"🟢 '{stream_name}' live chat is still active (probe OK via {detail}) — restoring ThemeMasterChat.")
         try:
             test_chat = safe_thememasterchat_create(stream_id)
             if test_chat.is_alive():
-                return test_chat, failures, False
+                return "restored", test_chat, cycles, None
             reason = describe_thememasterchat_stop(test_chat)
             _dispose_chat(test_chat)
-            add_log(f"ThemeMasterChat recovery attempt {attempt} failed for '{stream_name}': replacement chat not alive ({reason})")
+            add_log(f"ThemeMasterChat restore failed for '{stream_name}': replacement chat not alive ({reason})")
         except ConnectionQueueCancelled:
-            return None, failures, True
+            return "cancelled", None, cycles, None
         except Exception as e:
-            add_log(f"ThemeMasterChat recovery attempt {attempt} failed for '{stream_name}': {e}")
-        failures += 1
-        if failures >= THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES:
-            break
-        if _stop_wait(stop_flag, THEMEMASTERCHAT_UNCONFIRMED_RETRY_DELAY):
-            return None, failures, True
-    return None, failures, False
+            add_log(f"ThemeMasterChat restore failed for '{stream_name}': {e}")
+        cycles += 1
+        add_log(f"Failed probe cycle {cycles}/{THEMEMASTERCHAT_MAX_PROBE_CYCLES} for '{stream_name}'.")
+    return "exhausted", None, cycles, None
 
 
 def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
@@ -5177,9 +5169,11 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
     Each stream gets its own independent ThemeMasterChat -> Backup 1 API -> Backup 2
     API fallback chain, same as the original single-stream design.
 
-    v0.3.4.0: when ThemeMasterChat raises NoContents or dies 3 times right after
-    a restore, videos.list is asked whether the stream is live or ended before
-    the bot either retries ThemeMasterChat or stops the listener.
+    v0.3.4.1: when ThemeMasterChat raises NoContents or dies 3 times right after
+    a restore, ONE liveChatMessages.list call probes the chat. Success restores
+    ThemeMasterChat, a "chat is gone" error stops the listener, and after
+    THEMEMASTERCHAT_MAX_PROBE_CYCLES failed cycles the listener escalates to the
+    classic API polling fallback.
     """
     _clear_thememasterchat_retry_request(stream_id)  # a brand-new listener tries ThemeMasterChat first anyway
 
@@ -5257,13 +5251,10 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
     rapid_thememasterchat_deaths = 0        # consecutive deaths shortly after a restore
     THEMEMASTERCHAT_RETRY_INTERVAL = 120
 
-    # v0.3.4.0: status-verification state (per stream, never global).
-    unconfirmed_recovery_failures = 0       # consecutive failed recoveries while status is unknown
-    recovered_with_unconfirmed_status = False  # the current chat came from that recovery loop
-    last_status_check_at = 0.0              # last videos.list check for this stream
-    last_status_result = None               # cached "live"/"unknown" for the cooldown window
-    ended_confirmed = False                 # videos.list confirmed the stream ended
-    removed_unconfirmed = False             # removed after the unconfirmed-recovery limit
+    # v0.3.4.1: live-chat probe state (per stream, never global).
+    probe_cycles = 0                        # consecutive failed probe -> restore cycles
+    recovered_after_probe = False           # the current chat was restored after a successful probe
+    ended_confirmed = False                 # YouTube said the chat is gone (stream ended)
 
     # Stream-end detection: count consecutive API failures
     # If we get 3+ in a row, the stream has likely ended
@@ -5290,17 +5281,17 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
     while not stop_flag.is_set():
         stream_name = get_stream_label(stream_id, stream_name)  # v0.3.0.3: pick up renames from /live
 
-        # v0.3.4.0: a chat recovered while the status was unconfirmed only
-        # counts as a successful reconnection after it survives the rapid-death
-        # window. Until then its failures stay consecutive, so a create/die loop
-        # cannot run forever.
-        if (recovered_with_unconfirmed_status
-                and time.time() - chat_started_at >= THEMEMASTERCHAT_RAPID_DEATH_WINDOW):
-            recovered_with_unconfirmed_status = False
-            unconfirmed_recovery_failures = 0
-            # Keep last_status_check_at/last_status_result: the 60-second
-            # per-stream videos.list cooldown still applies after a reset.
-            add_log(f"ThemeMasterChat recovery for '{stream_name}' is stable — recovery-failure counter reset.")
+        # v0.3.4.1: failed probe cycles only reset once ThemeMasterChat survives the
+        # rapid-death window, so a create/die loop can never run forever. Not done in
+        # API fallback mode, where chat_started_at belongs to a dead chat object.
+        if (probe_cycles
+                and not use_api_fallback
+                and chat is not None
+                and time.time() - chat_started_at >= THEMEMASTERCHAT_RAPID_DEATH_WINDOW
+                and chat.is_alive()):
+            probe_cycles = 0
+            recovered_after_probe = False
+            add_log(f"ThemeMasterChat for '{stream_name}' is stable — failed-cycle counter reset.")
 
         try:
             current_time = time.time()
@@ -5324,8 +5315,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                         chat_started_at = time.time()
                         use_api_fallback = False
                         next_page_token = None
-                        unconfirmed_recovery_failures = 0
-                        recovered_with_unconfirmed_status = False
+                        recovered_after_probe = False
                         add_log(f"ThemeMasterChat restored for '{stream_name}'!")
                         continue
                     reason = describe_thememasterchat_stop(test_chat)
@@ -5345,83 +5335,65 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                     else:
                         rapid_thememasterchat_deaths = 0  # it lived a while, so this is an isolated death
 
-                    # v0.3.4.0: a chat created by the unconfirmed-recovery loop
-                    # that dies again right away is another failed recovery, not
-                    # a fresh start. Stable chats reset the counter at the top of
-                    # the loop after surviving the rapid-death window.
-                    if recovered_with_unconfirmed_status:
-                        recovered_with_unconfirmed_status = False
-                        unconfirmed_recovery_failures += 1
+                    # v0.3.4.1: a chat restored after a successful probe that dies again
+                    # right away is a failed cycle, not a fresh start.
+                    if recovered_after_probe:
+                        recovered_after_probe = False
+                        probe_cycles += 1
                         add_log(
-                            f"ThemeMasterChat recovered while the status was unconfirmed but died after "
-                            f"{int(time.time() - chat_started_at)}s ({unconfirmed_recovery_failures}/"
-                            f"{THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES} consecutive failed recoveries)."
+                            f"ThemeMasterChat restored after a live chat probe but died after "
+                            f"{int(time.time() - chat_started_at)}s ({stop_reason}) — "
+                            f"failed cycle {probe_cycles}/{THEMEMASTERCHAT_MAX_PROBE_CYCLES}."
                         )
-                        if unconfirmed_recovery_failures >= THEMEMASTERCHAT_MAX_UNCONFIRMED_RECOVERIES:
-                            _handle_unconfirmed_recovery_limit(stream_id, stream_name)
-                            removed_unconfirmed = True
-                            break
 
-                    # v0.3.4.0: NoContents (and the other "ended" hints) and the
-                    # 3-rapid-death guard now ask videos.list before deciding.
-                    # They no longer switch straight to API fallback.
-                    status = None
+                    # v0.3.4.1: NoContents (and the other "ended" hints) and the 3-rapid-death
+                    # guard make ONE liveChatMessages.list probe instead of polling.
                     if thememasterchat_stop_means_ended(chat) or (
                         rapid_thememasterchat_deaths >= THEMEMASTERCHAT_MAX_RAPID_DEATHS
                     ):
                         if rapid_thememasterchat_deaths >= THEMEMASTERCHAT_MAX_RAPID_DEATHS:
                             add_log(f"ThemeMasterChat keeps dying right after restore ({rapid_thememasterchat_deaths}x in a row) for '{stream_name}': {stop_reason}.")
-
-                        now = time.time()
-                        if (last_status_result is not None
-                                and now - last_status_check_at < THEMEMASTERCHAT_STATUS_CHECK_COOLDOWN):
-                            status = last_status_result
-                            add_log(f"Using the recent videos.list status '{status}' for '{stream_name}' (checked {int(now - last_status_check_at)}s ago).")
                         else:
-                            add_log(f"🔎 Verifying '{stream_name}' ({stream_id}) with videos.list before deciding whether to stop or retry...")
-                            status = get_stream_live_status(stream_id, stream_name)
-                            last_status_check_at = now
-                            last_status_result = status
+                            add_log(f"ThemeMasterChat stopped for '{stream_name}': {stop_reason}.")
+                        rapid_thememasterchat_deaths = 0
 
-                        if status == STREAM_STATUS_ENDED:
-                            rapid_thememasterchat_deaths = 0
-                            unconfirmed_recovery_failures = 0
-                            _handle_confirmed_stream_end(stream_id, stream_name)
+                        if probe_cycles >= THEMEMASTERCHAT_MAX_PROBE_CYCLES:
+                            # Already failed too many cycles and no stable chat since: go
+                            # straight to polling instead of spending more quota on probes.
+                            add_log(f"ThemeMasterChat keeps failing for '{stream_name}' ({probe_cycles} failed cycles) — switching to API polling fallback.")
+                            use_api_fallback = True
+                            next_page_token = None
+                            last_thememasterchat_retry = time.time()
+                            continue
+
+                        outcome, probed_chat, probe_cycles, probe_detail = _probe_and_restore(
+                            stream_id, stream_name, liveChatId, stop_flag, probe_cycles,
+                        )
+                        if outcome == "cancelled":
+                            break
+                        if outcome == "ended":
+                            _handle_confirmed_stream_end(
+                                stream_id, stream_name,
+                                f"confirmed by liveChatMessages.list: {probe_detail}",
+                            )
                             ended_confirmed = True
                             break
-
-                        rapid_thememasterchat_deaths = 0
-                        if status == STREAM_STATUS_LIVE:
-                            # A now-confirmed-live stream ends the unconfirmed
-                            # recovery sequence; there is nothing left to count.
-                            unconfirmed_recovery_failures = 0
-                            recovered_with_unconfirmed_status = False
-                            add_log(f"🟢 videos.list confirms '{stream_name}' is still live — retrying ThemeMasterChat instead of API fallback.")
-                        else:
-                            add_log(f"videos.list could not confirm '{stream_name}' status — retrying ThemeMasterChat instead of API fallback.")
-
-                    if status == STREAM_STATUS_UNKNOWN:
-                        # Bounded retry loop. Unknown status never enters API fallback;
-                        # after the limit the listener stops and the stream is removed.
-                        recovered_chat, failures, cancelled = _recover_thememasterchat_unconfirmed(
-                            stream_id, stream_name, stop_flag,
-                            failures_so_far=unconfirmed_recovery_failures,
-                        )
-                        unconfirmed_recovery_failures = failures
-                        if cancelled:
-                            break
-                        if recovered_chat is not None:
-                            chat = _register_chat(stream_id, recovered_chat, generation)
+                        if outcome == "restored":
+                            chat = _register_chat(stream_id, probed_chat, generation)
                             chat_started_at = time.time()
                             use_api_fallback = False
                             next_page_token = None
-                            recovered_with_unconfirmed_status = True
-                            add_log(f"ThemeMasterChat recovered for '{stream_name}' after an unconfirmed status check!")
+                            recovered_after_probe = True
+                            add_log(f"ThemeMasterChat restored for '{stream_name}' after a successful live chat probe!")
                             continue
-                        _handle_unconfirmed_recovery_limit(stream_id, stream_name)
-                        removed_unconfirmed = True
-                        unconfirmed_recovery_failures = 0
-                        break
+                        if outcome == "quota":
+                            add_log(f"All API clients are out of quota for '{stream_name}' — switching to API fallback, which handles the quota-reset wait.")
+                        else:
+                            add_log(f"ThemeMasterChat keeps failing for '{stream_name}' although the live chat is readable ({probe_cycles} failed cycles) — switching to API polling fallback.")
+                        use_api_fallback = True
+                        next_page_token = None
+                        last_thememasterchat_retry = time.time()
+                        continue
 
                     add_log(f"ThemeMasterChat stopped for '{stream_name}': {stop_reason}. Attempting to restore ThemeMasterChat...")
                     restore_error = None
@@ -5433,8 +5405,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                             chat_started_at = time.time()
                             use_api_fallback = False
                             next_page_token = None
-                            unconfirmed_recovery_failures = 0
-                            recovered_with_unconfirmed_status = False
+                            recovered_after_probe = False
                             add_log(f"ThemeMasterChat restored for '{stream_name}'!")
                             continue
                         restore_error = f"replacement chat not alive ({describe_thememasterchat_stop(test_chat)})"
@@ -5550,7 +5521,8 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                 consecutive_api_failures = 0  # Quota errors don't mean the stream ended
             elif gone_reason:
                 # YouTube explicitly says the chat is gone -> no need for 3 strikes
-                add_log(f"🔴 Stream '{stream_name}' ({stream_id}) — {gone_reason}. Stopping listener.")
+                _handle_confirmed_stream_end(stream_id, stream_name, f"confirmed by the YouTube API: {gone_reason}")
+                ended_confirmed = True
                 break  # Exit the while loop
             elif e.resp.status == 404:
                 # Any other 404 → stream may have ended (3-strike check)
@@ -5582,8 +5554,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                     chat_started_at = time.time()
                     use_api_fallback = False
                     next_page_token = None
-                    unconfirmed_recovery_failures = 0
-                    recovered_with_unconfirmed_status = False
+                    recovered_after_probe = False
                     add_log(f"ThemeMasterChat restored for '{stream_name}' after chat loop error!")
                     continue
                 else:
@@ -5601,12 +5572,9 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
         # stop_stream_listener() already cleaned up all per-stream state.
         add_log(f"'{stream_name}' ({stream_id}) listener stopped (removed via /live dashboard).")
     elif ended_confirmed:
-        # videos.list confirmed the end. Auto-managed entries were already
+        # YouTube said the chat is gone. Auto-managed entries were already
         # removed; manual entries stay in the Live list as ⚪ Stopped.
-        add_log(f"'{stream_name}' ({stream_id}) listener stopped (stream ended — confirmed by videos.list).")
-    elif removed_unconfirmed:
-        # The 3-consecutive-unconfirmed-recovery limit removed the record.
-        add_log(f"'{stream_name}' ({stream_id}) listener stopped (status unconfirmed; recovery limit reached).")
+        add_log(f"'{stream_name}' ({stream_id}) listener stopped (stream ended — confirmed by the YouTube API).")
     else:
         # Loop exited on its own (break — stream ended / too many API
         # errors). The wrapper below clears active_stream_ids so /live shows
