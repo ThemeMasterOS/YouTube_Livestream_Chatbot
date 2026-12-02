@@ -7,6 +7,8 @@ import re
 import time
 import random
 import threading
+import queue
+import atexit
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -271,7 +273,25 @@ def chat_gone_description(e):
     return None
 
 # --- Global Log Storage (Holds last 100 entries) ---
-chat_logs = deque(maxlen=100)   # holds (id, text) tuples
+# --- Persistent logs (v0.3.5.0) ---
+# Every log line is also appended to LOG_FILE (JSON lines) so the dashboard history
+# survives a restart. RAM keeps only the newest LOG_MEMORY_ENTRIES for the live view;
+# older entries are read from the file on demand ("Load older logs").
+LOG_FILE = "bot_logs.jsonl"
+try:
+    LOG_RETENTION_DAYS = max(1, min(365, int(os.environ.get("LOG_RETENTION_DAYS", "7"))))
+except ValueError:
+    LOG_RETENTION_DAYS = 7
+LOG_MEMORY_ENTRIES = 1000
+LOG_FILE_MAX_BYTES = 5 * 1024 * 1024    # oldest lines are trimmed when the file grows past this
+LOG_PAGE_DEFAULT = 200                  # entries per "Load older logs" tap
+LOG_PAGE_MAX = 500
+_log_queue = queue.Queue(maxsize=20000)  # (id, ts, message) waiting for the writer thread
+_log_disk_ok = True                      # flips only on a failed/recovered write (reported once each)
+_last_log_day = ""                       # UTC date (YYYY-MM-DD) of the newest entry; drives the console date line
+
+# --- Global Log Storage (newest LOG_MEMORY_ENTRIES in RAM) ---
+chat_logs = deque(maxlen=LOG_MEMORY_ENTRIES)   # holds (id, text, epoch_seconds) tuples
 _log_lock = threading.Lock()
 _log_counter = 0                # monotonically increasing log ID
 _load_log_state = {}            # key -> last load-status message (suppresses identical repeats)
@@ -1071,15 +1091,227 @@ def make_user_key(userName, userChannelId):
 
 
 
+def _log_ts_prefix(ts):
+    return time.strftime("[%H:%M:%S UTC]", time.gmtime(ts))
+
+
+def _utc_date_label(ts):
+    gm = time.gmtime(ts)
+    return f"{time.strftime('%B', gm)} {gm.tm_mday}, {gm.tm_year}"
+
+
+def _next_utc_midnight(now):
+    return (int(now) // 86400 + 1) * 86400
+
+
 def add_log(message):
-    """Formats logs with a 24-hour UTC timestamp and pushes to memory and stdout."""
-    utc_timestamp = time.strftime("[%H:%M:%S UTC]", time.gmtime())
-    entry = f"{utc_timestamp} {message}"
-    global _log_counter
+    """Formats logs with a 24-hour UTC timestamp, then pushes to memory, the log file queue and stdout."""
+    now = int(time.time())
+    entry = f"{_log_ts_prefix(now)} {message}"
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    global _log_counter, _last_log_day
     with _log_lock:
         _log_counter += 1
-        chat_logs.append((_log_counter, entry))
+        chat_logs.append((_log_counter, entry, now))
+        try:
+            _log_queue.put_nowait((_log_counter, now, str(message)))   # never blocks the caller
+        except queue.Full:
+            pass
+        new_day = day != _last_log_day
+        _last_log_day = day
+    if new_day:
+        print(f"----------- {_utc_date_label(now)} -----------", flush=True)
     print(entry, flush=True)
+
+
+def _iter_log_file():
+    """Yield (id, ts, message) for every valid line of LOG_FILE, oldest first. Bad lines are skipped."""
+    try:
+        f = open(LOG_FILE, "r", encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    with f:
+        for line in f:
+            try:
+                o = json.loads(line)
+                yield int(o["i"]), int(o["ts"]), str(o["m"])
+            except Exception:
+                continue
+
+
+def _log_report_disk(ok, err=None):
+    """Report a disk problem once when it starts and once when it recovers (never on every write)."""
+    global _log_disk_ok
+    if ok and not _log_disk_ok:
+        _log_disk_ok = True
+        add_log(f"Disk logging recovered: writing to {LOG_FILE} again.")
+    elif not ok and _log_disk_ok:
+        _log_disk_ok = False
+        add_log(f"Could not write {LOG_FILE}: {err}. Continuing with RAM-only logs until it recovers.")
+
+
+def _log_append_batch(batch):
+    """Append (id, ts, message) tuples to LOG_FILE. Returns bytes written, or None on failure."""
+    text = "".join(
+        json.dumps({"i": i, "ts": ts, "m": m}, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for i, ts, m in batch
+    )
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as f:
+            f.write(text)
+    except Exception as e:
+        _log_report_disk(False, e)
+        return None
+    _log_report_disk(True)
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def _prune_log_file():
+    """
+    Rewrite LOG_FILE keeping only entries inside the retention window and under the
+    size cap (oldest lines go first). Uses a temp file + atomic replace, so a crash
+    leaves either the full old file or the full new one. Only the writer thread (or
+    boot, before the writer starts) calls this. Returns the number of lines dropped.
+    """
+    if not os.path.exists(LOG_FILE):
+        return 0
+    cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+    kept = []
+    total = 0
+    dropped = 0
+    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                o = json.loads(line)
+                int(o["i"])
+                ts = int(o["ts"])
+                str(o["m"])
+            except Exception:
+                dropped += 1          # corrupt or half-written line
+                continue
+            if ts < cutoff:
+                dropped += 1
+                continue
+            if not line.endswith("\n"):
+                line += "\n"
+            n = len(line.encode("utf-8", errors="replace"))
+            kept.append((line, n))
+            total += n
+    if total > LOG_FILE_MAX_BYTES:
+        target = int(LOG_FILE_MAX_BYTES * 0.9)   # trim below the cap so it doesn't re-trim on every append
+        start = 0
+        while total > target and start < len(kept):
+            total -= kept[start][1]
+            start += 1
+            dropped += 1
+        kept = kept[start:]
+    if dropped == 0:
+        return 0
+    tmp = LOG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
+        f.writelines(line for line, _ in kept)
+    os.replace(tmp, LOG_FILE)
+    return dropped
+
+
+def _log_prune_safely():
+    try:
+        dropped = _prune_log_file()
+    except Exception as e:
+        _log_report_disk(False, e)
+        return
+    if dropped:
+        add_log(f"Log cleanup: removed {dropped} old entr{'y' if dropped == 1 else 'ies'} ({LOG_RETENTION_DAYS}-day retention, {LOG_FILE_MAX_BYTES // (1024 * 1024)} MB cap).")
+
+
+def _log_writer_loop():
+    """Background thread: the only code that writes, prunes or replaces LOG_FILE after boot."""
+    next_prune = _next_utc_midnight(time.time())     # daily cleanup at 00:00 UTC
+    written_since_check = 0
+    while True:
+        try:
+            batch = []
+            try:
+                batch.append(_log_queue.get(timeout=30))
+                while len(batch) < 500:
+                    batch.append(_log_queue.get_nowait())
+            except queue.Empty:
+                pass
+            if batch:
+                n = _log_append_batch(batch)
+                if n is not None:
+                    written_since_check += n
+            now = time.time()
+            if now >= next_prune:
+                next_prune = _next_utc_midnight(now)
+                written_since_check = 0
+                _log_prune_safely()
+            elif written_since_check > 256 * 1024:
+                written_since_check = 0
+                try:
+                    if os.path.getsize(LOG_FILE) > LOG_FILE_MAX_BYTES:
+                        _log_prune_safely()
+                except OSError:
+                    pass
+        except Exception as e:                         # the writer must never die
+            print(f"[LOG] writer error: {e}", flush=True)
+            time.sleep(5)
+
+
+def _log_flush_on_exit():
+    """Write whatever is still queued when the process exits normally."""
+    batch = []
+    while True:
+        try:
+            batch.append(_log_queue.get_nowait())
+        except queue.Empty:
+            break
+    if batch:
+        _log_append_batch(batch)
+
+
+def get_logs_before(before_id, limit):
+    """Entries older than before_id, read from the log file: (entries oldest first, has_more)."""
+    limit = max(1, min(int(limit), LOG_PAGE_MAX))
+    window = deque(maxlen=limit + 1)
+    for i, ts, m in _iter_log_file():
+        if i < before_id:
+            window.append((i, ts, m))
+    has_more = len(window) > limit
+    items = list(window)[-limit:]
+    return [{"id": i, "ts": ts, "text": f"{_log_ts_prefix(ts)} {m}"} for i, ts, m in items], has_more
+
+
+def _init_log_persistence():
+    """Boot: prune the file, reload the newest entries into RAM (IDs continue), start the writer."""
+    global _log_counter, _last_log_day
+    tail = deque(maxlen=LOG_MEMORY_ENTRIES)
+    max_id = 0
+    dropped = 0
+    load_error = None
+    try:
+        dropped = _prune_log_file()
+        for i, ts, m in _iter_log_file():
+            tail.append((i, ts, m))
+            max_id = max(max_id, i)
+    except Exception as e:
+        load_error = e
+    with _log_lock:
+        _log_counter = max(_log_counter, max_id)
+        for i, ts, m in tail:
+            chat_logs.append((i, f"{_log_ts_prefix(ts)} {m}", ts))
+        if tail:
+            _last_log_day = time.strftime("%Y-%m-%d", time.gmtime(tail[-1][1]))
+    threading.Thread(target=_log_writer_loop, name="log-writer", daemon=True).start()
+    atexit.register(_log_flush_on_exit)
+    if load_error is not None:
+        _log_report_disk(False, load_error)
+    else:
+        extra = f", removed {dropped} old" if dropped else ""
+        add_log(f"Loaded {len(tail)} log entries from {LOG_FILE} ({LOG_RETENTION_DAYS}-day retention{extra}).")
+
+
+_init_log_persistence()
 
 
 def seconds_until_next_midnight_pt():
@@ -1378,7 +1610,7 @@ def get_logs_since(since_id):
     with _log_lock:
         snapshot = list(chat_logs)
         latest = _log_counter
-    return latest, [{"id": i, "text": t} for i, t in snapshot if i > since_id]
+    return latest, [{"id": i, "text": t, "ts": ts} for i, t, ts in snapshot if i > since_id]
 
 
 def get_leaderboard_rows():
@@ -1887,7 +2119,7 @@ CHANNEL_UI_JS = r"""
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.4.1"
+BOT_VERSION = "0.3.5.0"
 BOT_STARTED_AT = time.time()
 DASHBOARD_PAGES = ("home", "commands", "leaderboard", "logs", "channels", "live", "moderation", "themes")
 
@@ -2016,6 +2248,7 @@ th{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute
 label.f{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
 .term{background:var(--term);border:1px solid var(--line);border-radius:12px;height:min(62vh,520px);overflow-y:auto;padding:10px 14px;font-size:13px;position:relative}
 .term div{padding:3px 0;border-bottom:1px solid var(--line);word-break:break-word}
+.term .logsep{text-align:center;color:var(--muted);font-weight:600;border-bottom:0;padding:10px 0 4px}
 .term .t{color:var(--muted)}
 .lockbar{background:var(--surface2);border:1px dashed var(--line);border-radius:10px;padding:9px 12px;font-size:13px;margin-bottom:14px}
 .themes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:16px}
@@ -2364,31 +2597,88 @@ __CHANNEL_CSS__
 
   function renderLogs() {
     view.innerHTML = head('🤖 YouTube Bot Live Logs (UTC)', 'Oldest at the top, newest at the bottom. <span id="lst"></span>') +
-      '<div class="row" style="margin-bottom:10px"><button id="pz" type="button">⏸ Pause</button><button id="jump" type="button" hidden>↓ Jump to latest</button></div><div class="term mono" id="term"><span class="sub">Loading…</span></div>';
-    var term = $('term'), lst = $('lst'), jump = $('jump'), pz = $('pz');
+      '<div class="row" style="margin-bottom:10px"><button id="pz" type="button">⏸ Pause</button><button id="jump" type="button" hidden>↓ Jump to latest</button><button id="older" type="button">↑ Load older logs</button></div><div class="term mono" id="term"><span class="sub">Loading…</span></div>';
+    var term = $('term'), lst = $('lst'), jump = $('jump'), pz = $('pz'), older = $('older');
+    var LIVE_CAP = 1000, SCREEN_MAX = 5000, PAGE = 200;
     var lastId = 0, paused = false, seen = {}, timer = null, failures = 0, inFlight = false, resync = false, first = true;
+    var count = 0, cap = LIVE_CAP, bottomDay = '', hasMore = true, loadingOlder = false;
     function setStatus(m, err) { lst.textContent = m; lst.style.color = err ? 'var(--warn)' : ''; }
     function near() { return term.scrollHeight - term.scrollTop - term.clientHeight < 40; }
+    function dayKey(ts) { return new Date(ts * 1000).toISOString().slice(0, 10); }
+    function sepNode(ts) {   /* "----------- December 2, 2026 -----------" whenever the UTC date changes */
+      var d = document.createElement('div'); d.className = 'logsep'; d.dataset.day = dayKey(ts);
+      d.textContent = '----------- ' + new Date(ts * 1000).toLocaleDateString('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' }) + ' -----------';
+      return d;
+    }
+    function entryNode(e) {
+      var d = logNode(e.text); d.dataset.id = e.id;
+      if (e.ts) { d.dataset.ts = e.ts; d.dataset.day = dayKey(e.ts); }
+      return d;
+    }
+    function setOlderButton() {
+      if (loadingOlder) { older.disabled = true; older.textContent = 'Loading…'; }
+      else if (!hasMore) { older.disabled = true; older.textContent = 'No older logs'; }
+      else if (count >= SCREEN_MAX) { older.disabled = true; older.textContent = 'Screen limit reached (' + SCREEN_MAX + ')'; }
+      else { older.disabled = false; older.textContent = '↑ Load older logs'; }
+    }
+    function trim() {   /* drop the oldest entries past the cap, then keep exactly one date line on top */
+      var removed = false;
+      while (count > cap && term.firstChild) {
+        var n = term.firstChild;
+        if (n.dataset && n.dataset.id) { delete seen[n.dataset.id]; count--; }
+        term.removeChild(n); removed = true;
+      }
+      if (!removed) return;
+      while (term.firstChild && term.firstChild.className === 'logsep') term.removeChild(term.firstChild);
+      var f = term.firstChild;
+      if (f && f.dataset && f.dataset.ts) term.insertBefore(sepNode(Number(f.dataset.ts)), f);
+      hasMore = true;   /* what was trimmed is still in the log file */
+    }
     function add(entries) {
       var stick = first || near();
       if (first) { term.textContent = ''; first = false; }
       entries.forEach(function (e) {
         if (seen[e.id]) return;
         seen[e.id] = 1; lastId = Math.max(lastId, e.id);
-        var d = logNode(e.text); d.dataset.id = e.id; term.appendChild(d);
+        var dk = e.ts ? dayKey(e.ts) : '';
+        if (dk && dk !== bottomDay) term.appendChild(sepNode(e.ts));
+        if (dk) bottomDay = dk;
+        term.appendChild(entryNode(e)); count++;
       });
-      while (term.children.length > 100) { delete seen[term.firstChild.dataset.id]; term.removeChild(term.firstChild); }
+      trim();
       var note = term.querySelector('.empty');
       if (!term.querySelector('[data-id]')) {
         if (!note) { note = document.createElement('div'); note.className = 'empty'; note.textContent = 'No chat activity logged yet.'; term.appendChild(note); }
       } else if (note) note.parentNode.removeChild(note);
       if (stick) term.scrollTop = term.scrollHeight; else jump.hidden = false;
+      setOlderButton();
+    }
+    function prepend(entries) {   /* entries: oldest first, all older than what is on screen */
+      var frag = document.createDocumentFragment(), prevDay = '', added = 0;
+      entries.forEach(function (e) {
+        if (seen[e.id]) return;
+        seen[e.id] = 1; added++;
+        var dk = e.ts ? dayKey(e.ts) : '';
+        if (dk && dk !== prevDay) frag.appendChild(sepNode(e.ts));
+        if (dk) prevDay = dk;
+        frag.appendChild(entryNode(e));
+      });
+      if (!added) return;
+      var firstEntry = term.querySelector('[data-id]');
+      if (firstEntry && firstEntry.dataset.day && firstEntry.dataset.day === prevDay) {   /* same UTC day continues: drop the duplicate date line */
+        var top = term.firstChild;
+        if (top && top.className === 'logsep') term.removeChild(top);
+      }
+      var prevHeight = term.scrollHeight, prevTop = term.scrollTop;
+      term.insertBefore(frag, term.firstChild);
+      term.scrollTop = prevTop + (term.scrollHeight - prevHeight);   /* keep the view where it was */
+      count += added; cap = Math.min(SCREEN_MAX, Math.max(cap, count));
     }
     function poll() {
       if (inFlight) return; inFlight = true;
       getJson('/api/logs?since=' + lastId).then(function (d) {
         failures = 0;
-        if (d.latest < lastId) { term.textContent = ''; seen = {}; lastId = 0; first = true; resync = true; return; }   /* server restarted: resync without a reload */
+        if (d.latest < lastId) { term.textContent = ''; seen = {}; lastId = 0; first = true; resync = true; count = 0; cap = LIVE_CAP; bottomDay = ''; hasMore = true; setOlderButton(); return; }   /* server restarted: resync without a reload */
         add(d.entries); setStatus('Updated ' + hhmmss(new Date()), false);
       }).catch(function () { failures++; if (failures >= 2) setStatus('Reconnecting…', true); })
         .then(function () { inFlight = false; if (resync) { resync = false; poll(); } });
@@ -2397,6 +2687,17 @@ __CHANNEL_CSS__
     pz.addEventListener('click', function () {
       paused = !paused; pz.textContent = paused ? '▶ Resume' : '⏸ Pause';
       if (paused) { clearInterval(timer); setStatus('Paused', false); } else { poll(); timer = setInterval(poll, 5000); }
+    });
+    older.addEventListener('click', function () {
+      if (loadingOlder || !hasMore) return;
+      var firstEntry = term.querySelector('[data-id]'), room = SCREEN_MAX - count;
+      if (!firstEntry || room <= 0) { setOlderButton(); return; }
+      loadingOlder = true; setOlderButton();
+      getJson('/api/logs?before=' + firstEntry.dataset.id + '&limit=' + Math.min(PAGE, room)).then(function (d) {
+        hasMore = !!d.has_more;
+        prepend(d.entries || []);
+      }).catch(function () { setStatus('Could not load older logs', true); })
+        .then(function () { loadingOlder = false; setOlderButton(); });
     });
     jump.addEventListener('click', function () { term.scrollTop = term.scrollHeight; jump.hidden = true; });
     term.addEventListener('scroll', function () { if (near()) jump.hidden = true; });
@@ -3507,13 +3808,32 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 
         elif route == "/api/logs":
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            try:
-                since_id = int(query.get("since", ["0"])[0])
-            except ValueError:
-                since_id = 0
-            latest_id, entries = get_logs_since(since_id)
-            body = json.dumps({"latest": latest_id, "entries": entries}).encode("utf-8")
-            self.send_response(200)
+            status = 200
+            if "before" in query:
+                # v0.3.5.0: "Load older logs" reads a page of older entries from the log file
+                try:
+                    before_id = int(query.get("before", ["0"])[0])
+                except ValueError:
+                    before_id = 0
+                try:
+                    page = int(query.get("limit", [str(LOG_PAGE_DEFAULT)])[0])
+                except ValueError:
+                    page = LOG_PAGE_DEFAULT
+                try:
+                    older, has_more = get_logs_before(before_id, page)
+                    payload = {"entries": older, "has_more": has_more}
+                except Exception:
+                    status = 503
+                    payload = {"error": "Could not read the log file.", "entries": [], "has_more": False}
+            else:
+                try:
+                    since_id = int(query.get("since", ["0"])[0])
+                except ValueError:
+                    since_id = 0
+                latest_id, entries = get_logs_since(since_id)
+                payload = {"latest": latest_id, "entries": entries}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
