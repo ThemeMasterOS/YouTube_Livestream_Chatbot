@@ -228,7 +228,8 @@ def describe_thememasterchat_stop(chat):
     try:
         chat.raise_for_status()
     except Exception as e:
-        return f"{_classify_thememasterchat_exception(e)} - {type(e).__name__}: {e}"
+        # ThemeMasterChat messages usually end with a period; callers add their own.
+        return f"{_classify_thememasterchat_exception(e)} - {type(e).__name__}: {str(e).rstrip(' .')}"
     return "no error reported"
 
 
@@ -289,6 +290,7 @@ LOG_PAGE_MAX = 500
 _log_queue = queue.Queue(maxsize=20000)  # (id, ts, message) waiting for the writer thread
 _log_disk_ok = True                      # flips only on a failed/recovered write (reported once each)
 _last_log_day = ""                       # UTC date (YYYY-MM-DD) of the newest entry; drives the console date line
+_log_state = {"oldest": 0}               # oldest entry ID in the log file (0 = none yet); tells the dashboard if older logs exist
 
 # --- Global Log Storage (newest LOG_MEMORY_ENTRIES in RAM) ---
 chat_logs = deque(maxlen=LOG_MEMORY_ENTRIES)   # holds (id, text, epoch_seconds) tuples
@@ -367,6 +369,7 @@ def _github_request(method, url, body=None):
 
 def github_load_json(file_path):
     """Fetch a JSON file straight from GitHub (source of truth)."""
+    _github_wait_for(file_path)   # v0.3.5.1: never read GitHub while a newer snapshot of this file is still queued
     url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO}/contents/{file_path}?ref={GITHUB_BRANCH}"
     try:
         result = _github_request("GET", url)
@@ -385,29 +388,147 @@ def github_load_json(file_path):
         return None
 
 
-def github_save_json(file_path, data, description):
-    """Push a JSON file to GitHub as a commit."""
-    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO}/contents/{file_path}"
-    content_str = json.dumps(data, indent=2)
-    encoded = base64.b64encode(content_str.encode("utf-8")).decode("utf-8")
+# --- GitHub upload queue (v0.3.5.1) ---
+# GitHub's contents API needs the file's current SHA on every update, so two uploads
+# running at once make the second one fail with "409 Conflict". Saves now go into a
+# queue: ONE background thread uploads one file at a time and keeps only the newest
+# pending snapshot per file, so a burst of saves becomes a single commit. Local disk is
+# always written first and immediately, so a failed upload never loses data.
+GITHUB_COALESCE_SECONDS = 1.0        # wait this long so quick back-to-back saves merge into one commit
+GITHUB_MAX_ATTEMPTS = 3              # for network errors / 5xx / 429; conflicts get their own single retry
+GITHUB_RETRY_DELAYS = [5, 15]        # seconds before attempts 2 and 3
+_github_pending = {}                 # file_path -> (content_str, description); newest save wins
+_github_inflight = set()             # files being uploaded right now
+_github_pending_lock = threading.Lock()
+_github_put_lock = threading.Lock()  # only one upload sequence at a time (worker thread or exit flush)
+_github_wake = threading.Event()
+_github_worker_thread = None
 
-    body = {
-        "message": f"Update {file_path} ({description})",
-        "content": encoded,
-        "branch": GITHUB_BRANCH,
-    }
-    existing_sha = _github_file_shas.get(file_path)
-    if existing_sha:
-        body["sha"] = existing_sha  # Required when updating an existing file
 
+def _github_refresh_sha(file_path):
+    """Re-read a file's current SHA from GitHub after a conflict. 404 means it doesn't exist yet."""
+    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO}/contents/{file_path}?ref={GITHUB_BRANCH}"
     try:
-        result = _github_request("PUT", url, body)
-        _github_file_shas[file_path] = result["content"]["sha"]
-        add_log(f"{file_path} backed up to GitHub.")
+        result = _github_request("GET", url)
+        _github_file_shas[file_path] = result["sha"]
         return True
-    except Exception as e:
-        add_log(f"GitHub save error for {file_path} (local save still succeeded): {e}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            _github_file_shas[file_path] = None
+            return True
         return False
+    except Exception:
+        return False
+
+
+def _github_put(file_path, content_str, description, max_attempts=None):
+    """Upload one snapshot. Returns True on success. Runs only on the worker thread or the exit flush."""
+    max_attempts = GITHUB_MAX_ATTEMPTS if max_attempts is None else max_attempts
+    url = f"{GITHUB_API_BASE}/repos/{GITHUB_REPO}/contents/{file_path}"
+    encoded = base64.b64encode(content_str.encode("utf-8")).decode("utf-8")
+    refreshed_after_conflict = False
+    attempt = 0
+    with _github_put_lock:
+        while True:
+            attempt += 1
+            body = {
+                "message": f"Update {file_path} ({description})",
+                "content": encoded,
+                "branch": GITHUB_BRANCH,
+            }
+            existing_sha = _github_file_shas.get(file_path)
+            if existing_sha:
+                body["sha"] = existing_sha  # Required when updating an existing file
+            try:
+                result = _github_request("PUT", url, body)
+                _github_file_shas[file_path] = result["content"]["sha"]
+                suffix = " (retried after a conflict)." if refreshed_after_conflict else "."
+                add_log(f"{file_path} backed up to GitHub{suffix}")
+                return True
+            except urllib.error.HTTPError as e:
+                if e.code in (409, 422) and not refreshed_after_conflict:
+                    # Stale or missing SHA (for example the file was edited on GitHub): refresh it and retry once.
+                    refreshed_after_conflict = True
+                    if _github_refresh_sha(file_path):
+                        attempt -= 1
+                        continue
+                transient = e.code >= 500 or e.code == 429
+                error = e
+            except Exception as e:
+                transient = True
+                error = e
+            if transient and attempt < max_attempts:
+                time.sleep(GITHUB_RETRY_DELAYS[min(attempt - 1, len(GITHUB_RETRY_DELAYS) - 1)])
+                continue
+            add_log(f"GitHub save error for {file_path} (local save still succeeded): {error}")
+            return False
+
+
+def _github_take_pending():
+    """Move everything pending to in-flight in one step, so a waiting loader can't miss it."""
+    with _github_pending_lock:
+        items = list(_github_pending.items())
+        _github_pending.clear()
+        _github_inflight.update(path for path, _ in items)
+    return items
+
+
+def _github_worker_loop():
+    while True:
+        _github_wake.wait()
+        time.sleep(GITHUB_COALESCE_SECONDS)   # lets back-to-back saves merge into one commit
+        _github_wake.clear()
+        for file_path, (content_str, description) in _github_take_pending():
+            try:
+                _github_put(file_path, content_str, description)
+            except Exception as e:             # the worker must never die
+                add_log(f"GitHub save error for {file_path} (local save still succeeded): {e}")
+            finally:
+                with _github_pending_lock:
+                    _github_inflight.discard(file_path)
+
+
+def _github_ensure_worker():
+    global _github_worker_thread
+    with _github_pending_lock:
+        if _github_worker_thread is not None and _github_worker_thread.is_alive():
+            return
+        _github_worker_thread = threading.Thread(target=_github_worker_loop, name="github-uploader", daemon=True)
+        _github_worker_thread.start()
+
+
+def github_save_json(file_path, data, description):
+    """Queue a JSON file for upload to GitHub (newest snapshot per file wins). Returns immediately."""
+    content_str = json.dumps(data, indent=2)   # snapshot now: later changes by the caller must not leak in
+    with _github_pending_lock:
+        _github_pending[file_path] = (content_str, description)
+    _github_ensure_worker()
+    _github_wake.set()
+    return True
+
+
+def _github_wait_for(file_path, timeout=20):
+    """Block (bounded) until nothing for this file is queued or uploading, so a reload never reads stale GitHub data."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _github_pending_lock:
+            busy = file_path in _github_pending or file_path in _github_inflight
+        if not busy:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _github_flush():
+    """On exit: upload whatever is still queued (one attempt each) instead of losing it."""
+    for file_path, (content_str, description) in _github_take_pending():
+        try:
+            _github_put(file_path, content_str, description, max_attempts=1)
+        except Exception:
+            pass
+        finally:
+            with _github_pending_lock:
+                _github_inflight.discard(file_path)
 
 
 def load_json_with_fallback(file_path, label):
@@ -444,19 +565,30 @@ def load_json_with_fallback(file_path, label):
         return {}
 
 
-def save_json_with_backup(file_path, data, description):
-    """Save JSON locally (fast, always works) and back up to GitHub (durable)."""
-    try:
-        with open(file_path, 'w') as f:
-            json.dump(data, f, indent=2)
-        add_log(f"{file_path} saved to local disk.")
-    except Exception as e:
-        add_log(f"Error saving local {file_path}: {e}")
+_file_save_locks = {}
+_file_save_locks_guard = threading.Lock()
 
-    if _github_configured():
-        github_save_json(file_path, data, description)
-    else:
-        add_log(f"GITHUB_TOKEN/GITHUB_REPO not set — skipping GitHub backup for {file_path} (local only, won't survive cold-start).")
+
+def _file_save_lock(file_path):
+    with _file_save_locks_guard:
+        return _file_save_locks.setdefault(file_path, threading.Lock())
+
+
+def save_json_with_backup(file_path, data, description):
+    """Save JSON locally (fast, always works) and queue a GitHub backup (durable)."""
+    # v0.3.5.1: one lock per file, so the local write and the queued upload always happen in the same order
+    with _file_save_lock(file_path):
+        try:
+            with open(file_path, 'w') as f:
+                json.dump(data, f, indent=2)
+            add_log(f"{file_path} saved to local disk.")
+        except Exception as e:
+            add_log(f"Error saving local {file_path}: {e}")
+
+        if _github_configured():
+            github_save_json(file_path, data, description)
+        else:
+            add_log(f"GITHUB_TOKEN/GITHUB_REPO not set — skipping GitHub backup for {file_path} (local only, won't survive cold-start).")
 
 
 # The channel monitor re-reads the stream list on every tick, and every /live
@@ -471,6 +603,11 @@ _streams_cache = None
 _streams_cache_time = 0.0
 _streams_version = 0
 _streams_cache_lock = threading.Lock()
+# v0.3.5.1: held across load -> change -> save of the stream list, so two threads (for
+# example two listeners whose streams end together) can't each save a stale copy that
+# undoes the other's change. Re-entrant. Lock order: this lock first, then active_streams_lock,
+# _channels_lock, _mon_lock or _streams_cache_lock; nothing that holds those takes this one.
+_streams_edit_lock = threading.RLock()
 
 
 def load_streams():
@@ -500,12 +637,13 @@ def save_streams(streams):
     global _streams_cache, _streams_cache_time, _streams_version
 
     snapshot = copy.deepcopy(streams)  # later changes by the caller must not leak in
-    with _streams_cache_lock:
-        _streams_cache = snapshot
-        _streams_cache_time = time.time()
-        _streams_version += 1
+    with _streams_edit_lock:           # cache update, local file and queued upload stay in one order
+        with _streams_cache_lock:
+            _streams_cache = snapshot
+            _streams_cache_time = time.time()
+            _streams_version += 1
 
-    save_json_with_backup(STREAMS_FILE, snapshot, f"{len(snapshot)} stream(s)")
+        save_json_with_backup(STREAMS_FILE, snapshot, f"{len(snapshot)} stream(s)")
 
 
 # --- Saved Channels (v0.2.7) ---
@@ -546,6 +684,8 @@ def _channels_state_locked():
                     "handle": str(entry.get("handle") or ""),
                     "monitor": entry.get("monitor") is True,   # v0.3.2.0: optional; missing = OFF
                 }
+                if entry.get("monitor_note"):                  # v0.3.5.1: why the bot turned Monitor off by itself
+                    clean[cid]["monitor_note"] = str(entry["monitor_note"])[:200]
         _channels_state = {
             "imported_stream_channels": bool(raw.get("imported_stream_channels")),
             "channels": clean,
@@ -563,7 +703,7 @@ def list_saved_channels():
     """Saved channels as a list of {id, name, handle}, sorted by display name."""
     with _channels_lock:
         channels = _channels_state_locked()["channels"]
-        items = [{"id": cid, "name": e["name"], "handle": e["handle"], "monitor": bool(e.get("monitor"))} for cid, e in channels.items()]
+        items = [{"id": cid, "name": e["name"], "handle": e["handle"], "monitor": bool(e.get("monitor")), "monitor_note": e.get("monitor_note", "")} for cid, e in channels.items()]
     items.sort(key=lambda c: channel_display_name(c["id"], c).lower())
     return items
 
@@ -593,9 +733,27 @@ def set_channel_monitor(channel_id, enabled):
         channels = _channels_state_locked()["channels"]
         if channel_id not in channels:
             return False
+        changed = False
         if bool(channels[channel_id].get("monitor")) != bool(enabled):
             channels[channel_id]["monitor"] = bool(enabled)
+            changed = True
+        if enabled and channels[channel_id].get("monitor_note"):
+            channels[channel_id].pop("monitor_note", None)   # v0.3.5.1: turning it back on clears the "channel not found" note
+            changed = True
+        if changed:
             _persist_channels_locked()
+        return True
+
+
+def turn_off_channel_monitor(channel_id, note):
+    """v0.3.5.1: turn Monitor off for a saved channel and remember why (shown on its Channels-tab card). False if not saved."""
+    with _channels_lock:
+        channels = _channels_state_locked()["channels"]
+        if channel_id not in channels:
+            return False
+        channels[channel_id]["monitor"] = False
+        channels[channel_id]["monitor_note"] = str(note)[:200]
+        _persist_channels_locked()
         return True
 
 
@@ -1163,6 +1321,8 @@ def _log_append_batch(batch):
         _log_report_disk(False, e)
         return None
     _log_report_disk(True)
+    if not _log_state["oldest"] and batch:
+        _log_state["oldest"] = batch[0][0]
     return len(text.encode("utf-8", errors="replace"))
 
 
@@ -1174,6 +1334,7 @@ def _prune_log_file():
     boot, before the writer starts) calls this. Returns the number of lines dropped.
     """
     if not os.path.exists(LOG_FILE):
+        _log_state["oldest"] = 0
         return 0
     cutoff = time.time() - LOG_RETENTION_DAYS * 86400
     kept = []
@@ -1205,6 +1366,7 @@ def _prune_log_file():
             start += 1
             dropped += 1
         kept = kept[start:]
+    _log_state["oldest"] = int(json.loads(kept[0][0])["i"]) if kept else 0
     if dropped == 0:
         return 0
     tmp = LOG_FILE + ".tmp"
@@ -1312,6 +1474,7 @@ def _init_log_persistence():
 
 
 _init_log_persistence()
+atexit.register(_github_flush)   # v0.3.5.1: runs before the log flush, so its log lines are still saved
 
 
 def seconds_until_next_midnight_pt():
@@ -1582,24 +1745,25 @@ def delete_streams_bulk(video_ids=None, only_stopped=False):
     now (decided here, on the server, so a stale /live page can't delete a
     stream that has since gone live).
     """
-    streams = load_streams()
-    if only_stopped:
-        video_ids = list(streams.keys())
-    deleted = stopped_running = not_found = 0
-    for video_id in (video_ids or []):
+    with _streams_edit_lock:
+        streams = load_streams()
         if only_stopped:
-            with active_streams_lock:
-                if video_id in active_stream_ids:
-                    continue  # went live since the page loaded: leave it alone
-        existed, was_running = _remove_stream_record(streams, video_id)
-        if existed:
-            deleted += 1
-            if was_running:
-                stopped_running += 1
-        else:
-            not_found += 1
-    if deleted:
-        save_streams(streams)
+            video_ids = list(streams.keys())
+        deleted = stopped_running = not_found = 0
+        for video_id in (video_ids or []):
+            if only_stopped:
+                with active_streams_lock:
+                    if video_id in active_stream_ids:
+                        continue  # went live since the page loaded: leave it alone
+            existed, was_running = _remove_stream_record(streams, video_id)
+            if existed:
+                deleted += 1
+                if was_running:
+                    stopped_running += 1
+            else:
+                not_found += 1
+        if deleted:
+            save_streams(streams)
     kind = "stopped streams" if only_stopped else "selected streams"
     add_log(f"Bulk delete ({kind}): removed {deleted} stream(s) ({stopped_running} were listening and got stopped).")
     return {"deleted": deleted, "stopped_running": stopped_running, "not_found": not_found}
@@ -1611,6 +1775,14 @@ def get_logs_since(since_id):
         snapshot = list(chat_logs)
         latest = _log_counter
     return latest, [{"id": i, "text": t, "ts": ts} for i, t, ts in snapshot if i > since_id]
+
+
+def get_oldest_log_id():
+    """Oldest log entry ID available (file or RAM); the dashboard shows "Load older logs" only if its oldest on-screen ID is newer than this."""
+    with _log_lock:
+        ram_oldest = chat_logs[0][0] if chat_logs else 0
+    candidates = [x for x in (ram_oldest, _log_state["oldest"]) if x]
+    return min(candidates) if candidates else 0
 
 
 def get_leaderboard_rows():
@@ -2119,7 +2291,7 @@ CHANNEL_UI_JS = r"""
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.5.0"
+BOT_VERSION = "0.3.5.1"
 BOT_STARTED_AT = time.time()
 DASHBOARD_PAGES = ("home", "commands", "leaderboard", "logs", "channels", "live", "moderation", "themes")
 
@@ -2249,6 +2421,8 @@ label.f{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
 .term{background:var(--term);border:1px solid var(--line);border-radius:12px;height:min(62vh,520px);overflow-y:auto;padding:10px 14px;font-size:13px;position:relative}
 .term div{padding:3px 0;border-bottom:1px solid var(--line);word-break:break-word}
 .term .logsep{text-align:center;color:var(--muted);font-weight:600;border-bottom:0;padding:10px 0 4px}
+.term #loglist{padding:0;border-bottom:0}
+.term .logmore{text-align:center;border-bottom:0;padding:4px 0 10px}
 .term .t{color:var(--muted)}
 .lockbar{background:var(--surface2);border:1px dashed var(--line);border-radius:10px;padding:9px 12px;font-size:13px;margin-bottom:14px}
 .themes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:16px}
@@ -2597,11 +2771,12 @@ __CHANNEL_CSS__
 
   function renderLogs() {
     view.innerHTML = head('🤖 YouTube Bot Live Logs (UTC)', 'Oldest at the top, newest at the bottom. <span id="lst"></span>') +
-      '<div class="row" style="margin-bottom:10px"><button id="pz" type="button">⏸ Pause</button><button id="jump" type="button" hidden>↓ Jump to latest</button><button id="older" type="button">↑ Load older logs</button></div><div class="term mono" id="term"><span class="sub">Loading…</span></div>';
-    var term = $('term'), lst = $('lst'), jump = $('jump'), pz = $('pz'), older = $('older');
+      '<div class="row" style="margin-bottom:10px"><button id="pz" type="button">⏸ Pause</button><button id="jump" type="button" hidden>↓ Jump to latest</button></div><div class="term mono" id="term"><div class="logmore" id="moreRow" hidden><button id="older" type="button">↑ Load older logs</button></div><div id="loglist"><span class="sub">Loading…</span></div></div>';
+    var term = $('term'), list = $('loglist'), moreRow = $('moreRow'), lst = $('lst'), jump = $('jump'), pz = $('pz'), older = $('older');
     var LIVE_CAP = 1000, SCREEN_MAX = 5000, PAGE = 200;
     var lastId = 0, paused = false, seen = {}, timer = null, failures = 0, inFlight = false, resync = false, first = true;
-    var count = 0, cap = LIVE_CAP, bottomDay = '', hasMore = true, loadingOlder = false;
+    var count = 0, cap = LIVE_CAP, bottomDay = '', loadingOlder = false;
+    var hasMore = false, oldestKnown = 0, exhaustedAt = 0, unseen = 0;
     function setStatus(m, err) { lst.textContent = m; lst.style.color = err ? 'var(--warn)' : ''; }
     function near() { return term.scrollHeight - term.scrollTop - term.clientHeight < 40; }
     function dayKey(ts) { return new Date(ts * 1000).toISOString().slice(0, 10); }
@@ -2615,43 +2790,49 @@ __CHANNEL_CSS__
       if (e.ts) { d.dataset.ts = e.ts; d.dataset.day = dayKey(e.ts); }
       return d;
     }
-    function setOlderButton() {
+    function firstId() { var f = list.querySelector('[data-id]'); return f ? Number(f.dataset.id) : 0; }
+    function refreshHasMore() {   /* older logs exist only if the oldest entry on screen is newer than the oldest one on the server */
+      var f = firstId();
+      hasMore = !!(oldestKnown && f && f > oldestKnown && f !== exhaustedAt);
+    }
+    function setMoreRow() {   /* the row lives at the top of the log box, so it is only seen after scrolling up to the top */
+      moreRow.hidden = !hasMore;
+      if (!hasMore) return;
       if (loadingOlder) { older.disabled = true; older.textContent = 'Loading…'; }
-      else if (!hasMore) { older.disabled = true; older.textContent = 'No older logs'; }
       else if (count >= SCREEN_MAX) { older.disabled = true; older.textContent = 'Screen limit reached (' + SCREEN_MAX + ')'; }
       else { older.disabled = false; older.textContent = '↑ Load older logs'; }
     }
     function trim() {   /* drop the oldest entries past the cap, then keep exactly one date line on top */
       var removed = false;
-      while (count > cap && term.firstChild) {
-        var n = term.firstChild;
+      while (count > cap && list.firstChild) {
+        var n = list.firstChild;
         if (n.dataset && n.dataset.id) { delete seen[n.dataset.id]; count--; }
-        term.removeChild(n); removed = true;
+        list.removeChild(n); removed = true;
       }
       if (!removed) return;
-      while (term.firstChild && term.firstChild.className === 'logsep') term.removeChild(term.firstChild);
-      var f = term.firstChild;
-      if (f && f.dataset && f.dataset.ts) term.insertBefore(sepNode(Number(f.dataset.ts)), f);
-      hasMore = true;   /* what was trimmed is still in the log file */
+      while (list.firstChild && list.firstChild.className === 'logsep') list.removeChild(list.firstChild);
+      var f = list.firstChild;
+      if (f && f.dataset && f.dataset.ts) list.insertBefore(sepNode(Number(f.dataset.ts)), f);
     }
     function add(entries) {
-      var stick = first || near();
-      if (first) { term.textContent = ''; first = false; }
+      var stick = first || near(), fresh = 0;
+      if (first) { list.textContent = ''; first = false; }
       entries.forEach(function (e) {
         if (seen[e.id]) return;
-        seen[e.id] = 1; lastId = Math.max(lastId, e.id);
+        seen[e.id] = 1; fresh++; lastId = Math.max(lastId, e.id);
         var dk = e.ts ? dayKey(e.ts) : '';
-        if (dk && dk !== bottomDay) term.appendChild(sepNode(e.ts));
+        if (dk && dk !== bottomDay) list.appendChild(sepNode(e.ts));
         if (dk) bottomDay = dk;
-        term.appendChild(entryNode(e)); count++;
+        list.appendChild(entryNode(e)); count++;
       });
       trim();
-      var note = term.querySelector('.empty');
-      if (!term.querySelector('[data-id]')) {
-        if (!note) { note = document.createElement('div'); note.className = 'empty'; note.textContent = 'No chat activity logged yet.'; term.appendChild(note); }
+      var note = list.querySelector('.empty');
+      if (!list.querySelector('[data-id]')) {
+        if (!note) { note = document.createElement('div'); note.className = 'empty'; note.textContent = 'No chat activity logged yet.'; list.appendChild(note); }
       } else if (note) note.parentNode.removeChild(note);
-      if (stick) term.scrollTop = term.scrollHeight; else jump.hidden = false;
-      setOlderButton();
+      if (stick) { term.scrollTop = term.scrollHeight; unseen = 0; jump.hidden = true; }
+      else if (fresh) { unseen += fresh; jump.hidden = false; }   /* only when something new actually arrived while scrolled up */
+      refreshHasMore(); setMoreRow();
     }
     function prepend(entries) {   /* entries: oldest first, all older than what is on screen */
       var frag = document.createDocumentFragment(), prevDay = '', added = 0;
@@ -2664,21 +2845,26 @@ __CHANNEL_CSS__
         frag.appendChild(entryNode(e));
       });
       if (!added) return;
-      var firstEntry = term.querySelector('[data-id]');
+      var prevHeight = term.scrollHeight, prevTop = term.scrollTop;   /* measured BEFORE the date line is removed, so the correction is the true net height added */
+      var firstEntry = list.querySelector('[data-id]');
       if (firstEntry && firstEntry.dataset.day && firstEntry.dataset.day === prevDay) {   /* same UTC day continues: drop the duplicate date line */
-        var top = term.firstChild;
-        if (top && top.className === 'logsep') term.removeChild(top);
+        var top = list.firstChild;
+        if (top && top.className === 'logsep') list.removeChild(top);
       }
-      var prevHeight = term.scrollHeight, prevTop = term.scrollTop;
-      term.insertBefore(frag, term.firstChild);
+      list.insertBefore(frag, list.firstChild);
       term.scrollTop = prevTop + (term.scrollHeight - prevHeight);   /* keep the view where it was */
       count += added; cap = Math.min(SCREEN_MAX, Math.max(cap, count));
+    }
+    function resetView() {   /* server restarted or the log file was reset: rebuild without a page reload */
+      list.textContent = ''; seen = {}; lastId = 0; first = true; resync = true; count = 0; cap = LIVE_CAP; bottomDay = '';
+      hasMore = false; oldestKnown = 0; exhaustedAt = 0; unseen = 0; jump.hidden = true; setMoreRow();
     }
     function poll() {
       if (inFlight) return; inFlight = true;
       getJson('/api/logs?since=' + lastId).then(function (d) {
         failures = 0;
-        if (d.latest < lastId) { term.textContent = ''; seen = {}; lastId = 0; first = true; resync = true; count = 0; cap = LIVE_CAP; bottomDay = ''; hasMore = true; setOlderButton(); return; }   /* server restarted: resync without a reload */
+        if (d.latest < lastId) { resetView(); return; }
+        oldestKnown = d.oldest || 0;
         add(d.entries); setStatus('Updated ' + hhmmss(new Date()), false);
       }).catch(function () { failures++; if (failures >= 2) setStatus('Reconnecting…', true); })
         .then(function () { inFlight = false; if (resync) { resync = false; poll(); } });
@@ -2690,17 +2876,21 @@ __CHANNEL_CSS__
     });
     older.addEventListener('click', function () {
       if (loadingOlder || !hasMore) return;
-      var firstEntry = term.querySelector('[data-id]'), room = SCREEN_MAX - count;
-      if (!firstEntry || room <= 0) { setOlderButton(); return; }
-      loadingOlder = true; setOlderButton();
-      getJson('/api/logs?before=' + firstEntry.dataset.id + '&limit=' + Math.min(PAGE, room)).then(function (d) {
-        hasMore = !!d.has_more;
-        prepend(d.entries || []);
-      }).catch(function () { setStatus('Could not load older logs', true); })
-        .then(function () { loadingOlder = false; setOlderButton(); });
+      var f = firstId(), room = SCREEN_MAX - count;
+      if (!f || room <= 0) { setMoreRow(); return; }
+      loadingOlder = true; setMoreRow();
+      getJson('/api/logs?before=' + f + '&limit=' + Math.min(PAGE, room)).then(function (d) {
+        var es = d.entries || [];
+        loadingOlder = false;
+        if (!d.has_more || !es.length) exhaustedAt = es.length ? Number(es[0].id) : f;
+        hasMore = !!d.has_more && es.length > 0;
+        setMoreRow();
+        prepend(es);
+        refreshHasMore(); setMoreRow();
+      }).catch(function () { loadingOlder = false; setStatus('Could not load older logs', true); setMoreRow(); });
     });
-    jump.addEventListener('click', function () { term.scrollTop = term.scrollHeight; jump.hidden = true; });
-    term.addEventListener('scroll', function () { if (near()) jump.hidden = true; });
+    jump.addEventListener('click', function () { term.scrollTop = term.scrollHeight; jump.hidden = true; unseen = 0; });
+    term.addEventListener('scroll', function () { if (near()) { jump.hidden = true; unseen = 0; } });
     cleanups.push(function () { clearInterval(timer); });
   }
 
@@ -2884,7 +3074,7 @@ CHANNELS_FRAGMENT_HTML = r"""
       if (c.search_note && c.source === 'api') h += '<div class="note">' + esc(c.search_note) + '</div>';
       if (c.last_error && c.source === 'api') h += '<div class="note"><span class="err">InnerTube error: ' + esc(c.last_error) + '</span></div>';
     } else {
-      h += '<div class="note">Monitoring is off for this channel.</div>';
+      h += c.monitor_note ? '<div class="note"><span class="err">' + esc(c.monitor_note) + '</span></div>' : '<div class="note">Monitoring is off for this channel.</div>';
     }
     if (c.last_found) h += '<div class="note">Last livestream found: ' + esc(c.last_found.title) + ' (' + fmt(c.last_found.at) + ')</div>';
     (c.broadcasts || []).forEach(function (b) {
@@ -3831,7 +4021,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     since_id = 0
                 latest_id, entries = get_logs_since(since_id)
-                payload = {"latest": latest_id, "entries": entries}
+                payload = {"latest": latest_id, "oldest": get_oldest_log_id(), "entries": entries}
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3917,24 +4107,25 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     }).encode("utf-8"))
                     return
 
-                streams = load_streams()
-                existing = streams.get(video_id)
-                if not isinstance(existing, dict):
-                    existing = {}
-                old_channel_id = existing.get('channel_id', '')
+                with _streams_edit_lock:
+                    streams = load_streams()
+                    existing = streams.get(video_id)
+                    if not isinstance(existing, dict):
+                        existing = {}
+                    old_channel_id = existing.get('channel_id', '')
 
-                label = data.get('label', '').strip() if has_label_field else existing.get('label', '')
-                record = dict(existing)  # keep any other saved fields
-                record.pop('auto', None)    # v0.3.2.0: a stream saved/edited by hand here is a manual entry; the monitor never touches it
-                record.pop('source', None)
-                record['label'] = label
-                if has_channel_field:
-                    if channel_id:
-                        record['channel_id'] = channel_id
-                    else:
-                        record.pop('channel_id', None)
-                streams[video_id] = record
-                save_streams(streams)
+                    label = data.get('label', '').strip() if has_label_field else existing.get('label', '')
+                    record = dict(existing)  # keep any other saved fields
+                    record.pop('auto', None)    # v0.3.2.0: a stream saved/edited by hand here is a manual entry; the monitor never touches it
+                    record.pop('source', None)
+                    record['label'] = label
+                    if has_channel_field:
+                        if channel_id:
+                            record['channel_id'] = channel_id
+                        else:
+                            record.pop('channel_id', None)
+                    streams[video_id] = record
+                    save_streams(streams)
                 if has_channel_field and channel_id:
                     ensure_channel_saved(channel_id)  # so it shows up in the Select Channel dropdown
 
@@ -3980,10 +4171,11 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             elif self.command == "DELETE":
                 video_id = self.path.split('/')[-1]
 
-                streams = load_streams()
-                if video_id in streams:
-                    del streams[video_id]
-                    save_streams(streams)
+                with _streams_edit_lock:
+                    streams = load_streams()
+                    if video_id in streams:
+                        del streams[video_id]
+                        save_streams(streams)
 
                 stop_stream_listener(video_id)
                 thememasterchat_manual_channel_patch.set_manual_channel_id(video_id, None)
@@ -5416,8 +5608,11 @@ def _handle_confirmed_stream_end(video_id, stream_name, reason):
     label = (entry.get("label") if isinstance(entry, dict) else "") or stream_name
     if isinstance(entry, dict) and entry.get("auto"):
         _mon_note_listener_ended(video_id)  # first, so the monitor never sees a "removed" tracked stream
-        _remove_stream_record(streams, video_id, stop_listener=False)
-        save_streams(streams)
+        with _streams_edit_lock:            # v0.3.5.1: reload fresh, so a simultaneous removal can't be undone
+            streams = load_streams()
+            if video_id in streams:
+                _remove_stream_record(streams, video_id, stop_listener=False)
+                save_streams(streams)
         add_log(f"🔴 '{label}' ({video_id}) has ended ({reason}). Listener stopped and removed from the Live list.")
     elif isinstance(entry, dict):
         add_log(f"🔴 '{label}' ({video_id}) has ended ({reason}). Listener stopped; kept in the Live list.")
@@ -5604,14 +5799,17 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
         # v0.3.4.1: failed probe cycles only reset once ThemeMasterChat survives the
         # rapid-death window, so a create/die loop can never run forever. Not done in
         # API fallback mode, where chat_started_at belongs to a dead chat object.
-        if (probe_cycles
+        # (also when probe_cycles is already 0: a first-try restore must clear recovered_after_probe too,
+        # otherwise a death hours later is wrongly counted as a failed cycle)
+        if ((probe_cycles or recovered_after_probe)
                 and not use_api_fallback
                 and chat is not None
                 and time.time() - chat_started_at >= THEMEMASTERCHAT_RAPID_DEATH_WINDOW
                 and chat.is_alive()):
+            if probe_cycles:
+                add_log(f"ThemeMasterChat for '{stream_name}' is stable — failed-cycle counter reset.")
             probe_cycles = 0
             recovered_after_probe = False
-            add_log(f"ThemeMasterChat for '{stream_name}' is stable — failed-cycle counter reset.")
 
         try:
             current_time = time.time()
@@ -5659,12 +5857,16 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                     # right away is a failed cycle, not a fresh start.
                     if recovered_after_probe:
                         recovered_after_probe = False
-                        probe_cycles += 1
-                        add_log(
-                            f"ThemeMasterChat restored after a live chat probe but died after "
-                            f"{int(time.time() - chat_started_at)}s ({stop_reason}) — "
-                            f"failed cycle {probe_cycles}/{THEMEMASTERCHAT_MAX_PROBE_CYCLES}."
-                        )
+                        lived = int(time.time() - chat_started_at)
+                        if lived < THEMEMASTERCHAT_RAPID_DEATH_WINDOW:
+                            probe_cycles += 1
+                            add_log(
+                                f"ThemeMasterChat restored after a live chat probe but died after "
+                                f"{lived}s ({stop_reason}) — "
+                                f"failed cycle {probe_cycles}/{THEMEMASTERCHAT_MAX_PROBE_CYCLES}."
+                            )
+                        else:
+                            probe_cycles = 0   # it ran long enough: not a failed cycle, start again from 0
 
                     # v0.3.4.1: NoContents (and the other "ended" hints) and the 3-rapid-death
                     # guard make ONE liveChatMessages.list probe instead of polling.
@@ -5949,6 +6151,9 @@ MONITOR_TAB_CACHE_SECONDS = 6 * 60 * 60     # re-read a channel's tab list this 
 MONITOR_PREMIERE_SCAN_INTERVAL = 2 * 60 * 60 # scan a channel's Videos tab this often
 MONITOR_PREMIERE_SCAN_LIMIT = 30            # newest Videos-tab IDs handed to videos.list
 MONITOR_SEARCH_INTERVAL = 300               # one fallback search.list request per 5 minutes
+MONITOR_CHANNEL_CHECK_INTERVAL = 6 * 3600   # v0.3.5.1: a fallback channel is re-verified with channels.list this often
+MONITOR_CHANNEL_UNKNOWN_RETRY = 900         # retry sooner after an inconclusive check (error / quota)
+MONITOR_CHANNEL_GONE_CONFIRM_GAP = 600      # the 2nd "no such channel" answer must come at least this long after the 1st
 MONITOR_RECHECK_INTERVAL = 300              # seconds, tracked broadcasts
 MONITOR_TICK_SECONDS = 2
 MONITOR_VERIFY_BATCH = 50
@@ -6384,6 +6589,64 @@ def _mon_search_discover(channel_id, event_type):
     return ids, sent["project"]
 
 
+def _mon_channel_exists(channel_id):
+    """
+    v0.3.5.1: channels.list (1 unit, normal bucket). A terminated or deleted channel makes
+    search.list return nothing instead of an error, so this is how a dead channel is told apart.
+    True = found, False = YouTube answered with no such channel,
+    None = couldn't tell (error, quota, odd response): never judge a channel on a failed call.
+    """
+    try:
+        resp = call_with_quota_failover(
+            lambda yt: yt.channels().list(part="id", id=channel_id).execute(),
+            "channel existence check",
+        )
+    except Exception:          # includes AllQuotasExhausted
+        return None
+    if not isinstance(resp, dict):
+        return None
+    items = resp.get("items")
+    if isinstance(items, list) and items:
+        return True
+    page_info = resp.get("pageInfo")
+    if isinstance(items, list) or (isinstance(page_info, dict) and page_info.get("totalResults") == 0):
+        return False           # items == [] or "0 results" (the API leaves "items" out when empty)
+    return None
+
+
+def _mon_verify_channel(cid, ch, now):
+    """
+    v0.3.5.1: existence check for one API-fallback channel. Needs two "no such channel" answers
+    at least MONITOR_CHANNEL_GONE_CONFIRM_GAP apart. Returns True only when the channel was just
+    confirmed gone and Monitor was turned off (the saved channel itself is kept).
+    """
+    exists = _mon_channel_exists(cid)
+    if exists is None:
+        with _mon_lock:
+            ch["last_exists_check"] = now - MONITOR_CHANNEL_CHECK_INTERVAL + MONITOR_CHANNEL_UNKNOWN_RETRY
+        return False
+    if exists:
+        with _mon_lock:
+            ch["last_exists_check"] = now
+            ch.pop("missing_since", None)
+        return False
+    with _mon_lock:
+        first_seen = ch.get("missing_since")
+        if first_seen is None:
+            ch["missing_since"] = now
+            ch["last_exists_check"] = now - MONITOR_CHANNEL_CHECK_INTERVAL + MONITOR_CHANNEL_GONE_CONFIRM_GAP
+            return False
+        if now - first_seen < MONITOR_CHANNEL_GONE_CONFIRM_GAP:
+            ch["last_exists_check"] = first_seen + MONITOR_CHANNEL_GONE_CONFIRM_GAP - MONITOR_CHANNEL_CHECK_INTERVAL
+            return False
+    saved = get_saved_channel(cid)
+    name = channel_display_name(cid, saved) if saved else cid
+    turn_off_channel_monitor(cid, "Channel not found: YouTube no longer returns this channel (terminated or deleted). Monitoring was turned off automatically.")
+    _mon_sync_channels()
+    add_log(f"📡 Monitor: channel '{name}' ({cid}) no longer exists (channels.list found nothing twice) — Monitor turned off on the Channels tab.")
+    return True
+
+
 def _mon_prune_locked():
     if len(_mon_videos) <= MONITOR_MAX_REMEMBERED:
         return
@@ -6692,6 +6955,16 @@ def _mon_run_search():
         cid = due[0]
         ch = _mon_channels[cid]
         event_type = ch.get("next_search_event") or "upcoming"
+    # v0.3.5.1: before spending a search on this channel, make sure it still exists
+    now2 = time.time()
+    if now2 - (ch.get("last_exists_check") or 0) >= MONITOR_CHANNEL_CHECK_INTERVAL:
+        if _mon_verify_channel(cid, ch, now2):
+            return
+    if ch.get("missing_since"):
+        # YouTube said "no such channel" once: wait for the confirming check instead of searching; rotate to the next channel
+        with _mon_lock:
+            ch["last_search"] = now2
+        return
     attempted = time.time()
     try:
         ids, project = _mon_search_discover(cid, event_type)
@@ -6742,12 +7015,15 @@ def _mon_uncertain(vid, rec, now):
 
 def _mon_stop_auto_stream(vid, reason):
     """Remove an auto-added stream (stops its listener). Manual Live-tab entries are never touched."""
-    streams = load_streams()
-    entry = streams.get(vid)
-    if isinstance(entry, dict) and entry.get("auto"):
-        label = entry.get("label") or vid
-        _remove_stream_record(streams, vid)
-        save_streams(streams)
+    label = None
+    with _streams_edit_lock:   # v0.3.5.1: load -> remove -> save without another thread's stale copy undoing it
+        streams = load_streams()
+        entry = streams.get(vid)
+        if isinstance(entry, dict) and entry.get("auto"):
+            label = entry.get("label") or vid
+            _remove_stream_record(streams, vid)
+            save_streams(streams)
+    if label is not None:
         add_log(f"📡 Monitor: '{label}' ({vid}) {reason}. Listener stopped and removed from the Live list.")
 
 
@@ -6915,10 +7191,15 @@ def _mon_admit():
         entry = streams.get(vid)
         if entry is None:
             label = (rec.get("title") or vid)[:60]
-            streams[vid] = {"label": label, "channel_id": rec.get("channel_id", ""), "auto": True, "source": "monitor"}
-            if not streams[vid]["channel_id"]:
-                streams[vid].pop("channel_id")
-            save_streams(streams)
+            new_entry = {"label": label, "channel_id": rec.get("channel_id", ""), "auto": True, "source": "monitor"}
+            if not new_entry["channel_id"]:
+                new_entry.pop("channel_id")
+            with _streams_edit_lock:   # v0.3.5.1: add to a fresh copy so a removal that landed meanwhile isn't undone
+                fresh = load_streams()
+                if vid not in fresh:
+                    fresh[vid] = new_entry
+                    save_streams(fresh)
+                streams = fresh
         else:
             label = entry.get("label") or rec.get("title") or vid
         cid = rec.get("channel_id")
@@ -7018,6 +7299,7 @@ def monitor_status_snapshot():
             casts = sorted(by_channel.get(c["id"], []), key=lambda b: (0 if b["status"] == "live" else 1, b["scheduled"] or 1e18))
             channels.append({
                 "id": c["id"], "name": c["name"], "handle": c["handle"], "monitor": c["monitor"],
+                "monitor_note": c.get("monitor_note", ""),
                 "source": source,
                 "last_check": ch.get("last_check"),
                 "next_check": ch.get("next_check") if c["monitor"] and source == "innertube" else None,
