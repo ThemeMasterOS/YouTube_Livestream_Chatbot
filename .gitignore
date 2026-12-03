@@ -37,3 +37,6 @@ backup2_token.json
 # Bot logs (contain viewers' usernames and chat messages)
 bot_logs.jsonl
 bot_logs.jsonl.tmp
+
+# Quota Usage
+quota_usage.json
