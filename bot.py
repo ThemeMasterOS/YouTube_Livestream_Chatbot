@@ -332,12 +332,13 @@ DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE = "{userName}, you have been timed out for {du
 DEFAULT_BLOCKLIST_REMINDER_MESSAGE = "{userName}, reminder: don't say bad words."
 MOD_REQUEST_MESSAGE = "Hey, can you add @ThemeMasterBot as a moderator? I can time out viewers who spam or use blocked words."
 
-# --- GitHub-backed persistence ---
-# Render's free tier wipes local disk on every cold-start and redeploy.
-# Instead of Persistent Disk (needs a credit card) or a database (costs money),
-# we use the repo itself as free storage: read/write JSON files directly via
-# GitHub's Contents API. Local disk is still used as a fast cache during a
-# running session; GitHub is the durable backing store. Generic enough to
+# --- GitHub-backed persistence (optional off-server backup) ---
+# On SillyDev the local disk survives restarts, so the local JSON files are the
+# primary copy. When GITHUB_TOKEN and GITHUB_REPO are set, every save is also
+# pushed to the repo through GitHub's Contents API as an off-server backup (and the
+# repo copy is used if the local file is missing or damaged). Local disk is still used
+# as a fast cache during a running session;
+# GitHub is the durable off-server copy. Generic enough to
 # back both streams_config.json and coins_config.json.
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")            # Personal access token, "repo" scope
 GITHUB_REPO = os.getenv("GITHUB_REPO")              # e.g. "ThemeMasterEXE/youtube-livestream-chatbot"
@@ -352,6 +353,17 @@ _github_file_shas = {}
 
 def _github_configured():
     return bool(GITHUB_TOKEN and GITHUB_REPO)
+
+
+_github_off_logged = False
+
+
+def _log_github_off_once():
+    """v0.3.6.0: one log line per run instead of one on every save."""
+    global _github_off_logged
+    if not _github_off_logged:
+        _github_off_logged = True
+        add_log("GitHub backup is off (GITHUB_TOKEN/GITHUB_REPO not set): data is saved to local disk only.")
 
 
 def _github_request(method, url, body=None):
@@ -588,7 +600,7 @@ def save_json_with_backup(file_path, data, description):
         if _github_configured():
             github_save_json(file_path, data, description)
         else:
-            add_log(f"GITHUB_TOKEN/GITHUB_REPO not set — skipping GitHub backup for {file_path} (local only, won't survive cold-start).")
+            _log_github_off_once()
 
 
 # The channel monitor re-reads the stream list on every tick, and every /live
@@ -872,7 +884,7 @@ def resolve_channel_input(text):
 
 # --- NeilCoins helpers ---
 
-# Coins are read and written on every !gamble/!giftpoint, so they need two
+# Coins are read and written on every !gamble/!giftcoins, so they need two
 # things at once: protection from hammering GitHub (secondary rate limits),
 # and always-correct balances.
 #
@@ -895,8 +907,8 @@ def resolve_channel_input(text):
 # changes. On a cold start the cache is empty, so the first load comes from
 # GitHub as before.
 #
-# Tradeoff accepted: if Render redeploys/crashes inside the 30-second window,
-# changes that only reached local disk are lost, since Render wipes it.
+# Tradeoff accepted: if the server loses its disk inside the 30-second window,
+# the newest changes that had not reached GitHub yet are lost.
 COINS_GITHUB_BACKUP_DELAY_SECONDS = 30
 COINS_CACHE_TTL_SECONDS = 60
 _coins_backup_timer = None
@@ -905,6 +917,10 @@ _coins_cache = None
 _coins_cache_time = 0
 _coins_version = 0  # bumped on every save, so a slow GitHub fetch can't clobber a newer save
 _coins_backup_lock = threading.Lock()
+# v0.3.6.0: held across load_coins() -> change -> save_coins() so two stream threads can't
+# overwrite each other's balance change (lost update). Reentrant. Use _coins_transaction(), which
+# refreshes the coin cache BEFORE taking this lock, so a slow GitHub read never blocks other commands.
+_coins_txn_lock = threading.RLock()
 
 
 def load_coins():
@@ -948,7 +964,7 @@ def _flush_coins_to_github():
         if _github_configured():
             github_save_json(COINS_FILE, data_to_send, f"{len(data_to_send)} user(s)")
         else:
-            add_log(f"GITHUB_TOKEN/GITHUB_REPO not set — skipping GitHub backup for {COINS_FILE} (local only, won't survive cold-start).")
+            _log_github_off_once()
 
 
 def save_coins(coins):
@@ -977,6 +993,16 @@ def save_coins(coins):
             _coins_backup_timer = threading.Timer(COINS_GITHUB_BACKUP_DELAY_SECONDS, _flush_coins_to_github)
             _coins_backup_timer.daemon = True
             _coins_backup_timer.start()
+
+
+@contextmanager
+def _coins_transaction():
+    """v0.3.6.0: lock for a coin read -> change -> save. The cache is warmed first (that is the only
+    step that can read GitHub), so inside the lock load_coins() is served from memory. Replies to
+    chat are sent after the block ends."""
+    load_coins()
+    with _coins_txn_lock:
+        yield
 
 
 def get_user_record(coins, user_key, display_name=None):
@@ -2285,13 +2311,20 @@ CHANNEL_UI_JS = r"""
 })();
 """
 
-# --- Render Port Binding & HTTP Server ---
+# --- SillyDev Port Binding & HTTP Server ---
 # ---------------------------------------------------------------------------
 # v0.3.0.0 dashboard: one shell page with hash routing (/#/home, /#/logs, ...).
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.5.1"
+BOT_VERSION = "0.3.6.0"
+
+# v0.3.6.0: base address used in chat links (!commands, !leaderboard). YouTube chat will not make the
+# raw SillyDev address (http://IP:port) clickable, so this defaults to the old onrender.com address,
+# which now redirects to SillyDev. Override with CHAT_LINK_BASE_URL in .env (no trailing slash needed).
+# v0.3.6.0: set TRUST_PROXY=1 in .env only when a reverse proxy (nginx, Cloudflare...) is in front of the bot.
+TRUST_PROXY = os.getenv("TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
+CHAT_LINK_BASE_URL = (os.getenv("CHAT_LINK_BASE_URL") or "https://youtube-livestream-chatbot.onrender.com").strip().rstrip("/")
 BOT_STARTED_AT = time.time()
 DASHBOARD_PAGES = ("home", "commands", "leaderboard", "logs", "channels", "live", "moderation", "themes")
 
@@ -2303,7 +2336,7 @@ def _cached_user_count():
         return len(_coins_cache) if _coins_cache is not None else None
 
 
-DASHBOARD_COMMANDS = [('hello / hi / hey', 'Greets the user.'), ('!revertical', 'dawg WHO said "revertical" 😭✌️'), ('!random / !rand', 'Tells a random joke.'), ('!chatmbr <query> / !ai <query>', 'Asks ChatMBR a question.'), ('E', 'E'), ('!say <text>', 'Makes the bot repeat your text.'), ('!commands / !help', 'Displays this command list page.'), ('!coins', 'Shows your current NeilCoins balance.'), ('!gamble <number>', 'Bets that many NeilCoins — 50/50 chance to double it or lose it.'), ('!giftpoint @Username <points>', "Gifts NeilCoins to another user (can't gift yourself)."), ('!resetcoins', 'Grants +25 NeilCoins, but only if your balance is exactly 0. Max 5 uses ever.'), ('!angryrevertical', 'Lose 1,000 NeilCoins, but only if your balance is above 1,000.'), ('!leaderboard', 'Links to the /leaderboard page (top 50 users by NeilCoins).'), ('!quiz', 'Starts a 3 minute tech quiz with A, B, C, D choices (one quiz at a time per stream).'), ('!ans a', 'Answers the quiz (a, b, c or d). The first correct answer wins +67 NeilCoins. Wrong answers cost nothing and you can try again.')]
+DASHBOARD_COMMANDS = [('hello / hi / hey', 'Greets the user.'), ('!revertical', 'dawg WHO said "revertical" 😭✌️'), ('!random / !rand', 'Tells a random joke.'), ('!chatmbr <query> / !ai <query>', 'Asks ChatMBR a question.'), ('E', 'E'), ('!say <text>', 'Makes the bot repeat your text.'), ('!commands / !help', 'Displays this command list page.'), ('!coins', 'Shows your current NeilCoins balance.'), ('!gamble <number>', 'Bets that many NeilCoins — 50/50 chance to double it or lose it.'), ('!giftcoins / !giftpoint @Username <coins>', "Gifts NeilCoins to another user (can't gift yourself)."), ('!resetcoins', 'Grants +25 NeilCoins, but only if your balance is exactly 0. Max 5 uses ever.'), ('!angryrevertical', 'Lose 1,000 NeilCoins, but only if your balance is above 1,000.'), ('!leaderboard', 'Links to the /leaderboard page (top 50 users by NeilCoins).'), ('!quiz', 'Starts a 3 minute tech quiz with A, B, C, D choices (one quiz at a time per stream).'), ('!ans a', 'Answers the quiz (a, b, c or d). The first correct answer wins +67 NeilCoins. Wrong answers cost nothing and you can try again.')]
 
 # The channel picker/dialog CSS was written for the old dark pages; map its hex palette onto the theme variables.
 _THEME_HEX = {"#0d1117": "var(--bg)", "#161b22": "var(--surface)", "#30363d": "var(--line)", "#21262d": "var(--surface2)",
@@ -2403,6 +2436,11 @@ h1{font-size:26px;margin:0 0 4px;letter-spacing:-.02em}
 .sub{color:var(--muted);margin:0 0 22px}
 #view.refreshing{opacity:.45;transition:opacity .15s}
 .rf-badge{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:60;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:6px 16px;font-size:13px;box-shadow:var(--shadow)}
+.qrow{margin-bottom:14px}.qtitle{font-weight:600;font-size:14px;margin-bottom:6px}
+.qbar{height:12px;border-radius:999px;background:var(--line);overflow:hidden}
+.qfill{height:100%;border-radius:999px;transition:width .4s}
+.q-ok{background:var(--ok)}.q-warn{background:var(--warn)}.q-crit{background:var(--bad)}
+.qmeta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:4px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
 .card h3{margin:0 0 10px;font-size:15px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:16px}
@@ -2521,8 +2559,7 @@ label.cell-label.ctl{display:block;position:absolute;width:1px;height:1px;margin
 }
 
 /* ===== Live / Moderation fragments (existing markup, themed) ===== */
-.frag .box,.frag .add-box,.frag .backup-box{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
-.frag .backup-box{border-color:var(--warn)}.frag .backup-box h3{color:var(--warn)}
+.frag .box,.frag .add-box{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
 .frag h2{font-size:18px;margin:20px 0 8px;letter-spacing:-.01em}
 .frag h3{margin:0 0 8px;font-size:15px}
 .frag .note{color:var(--muted);font-size:13px}
@@ -2531,7 +2568,7 @@ label.cell-label.ctl{display:block;position:absolute;width:1px;height:1px;margin
 .frag textarea{min-height:70px;margin-bottom:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
 .frag .add-box input{margin:0 8px 8px 0}
 .frag .add-btn,.frag .save-btn{background:var(--ok);color:var(--bg);border-color:var(--ok);font-weight:700}
-.frag-mod .add-btn,.frag .restore-btn{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700}
+.frag-mod .add-btn{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700}
 .frag .copy-btn{background:var(--warn);color:var(--bg);border-color:var(--warn);font-weight:700}
 .frag .danger-btn,.frag .delete-btn{background:var(--bad);color:var(--bg);border-color:var(--bad);font-weight:700}
 .frag .bulk-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
@@ -2721,15 +2758,30 @@ __CHANNEL_CSS__
     return d;
   }
 
+  function loadQuota() {
+    getJson('/api/quota').then(function (q) {
+      var b = $('quotaBody'); if (!b) return;
+      var left = Math.max(0, q.reset_at - Date.now() / 1000), h = Math.floor(left / 3600), m = Math.floor((left % 3600) / 60);
+      b.innerHTML = q.rows.map(function (r) {
+        return '<div class="qrow"><div class="qtitle">' + esc(r.label) + '</div><div class="qbar"><div class="qfill q-' + r.level + '" style="width:' + Math.min(100, r.percent) + '%"></div></div>' +
+          '<div class="qmeta"><span>' + Number(r.used).toLocaleString('en-US') + '</span><span>' + r.percent.toFixed(1) + '%</span><span>' + Number(r.limit).toLocaleString('en-US') + '</span></div></div>';
+      }).join('') + '<div class="sub" style="margin:0">Resets at 00:00 PT (' + esc(q.reset_utc) + ') · in ' + h + 'h ' + m + 'm</div>';
+    }).catch(function () { var b = $('quotaBody'); if (b) b.textContent = 'Could not load quota usage.'; });
+  }
+
   function renderHome() {
     var n = boot.listening || 0;
     view.innerHTML = '<div class="hero"><h1>Welcome back, Theme Master</h1><p class="sub" style="margin:0"><span class="dot"></span>Bot online · listening to ' + n + ' stream' + (n === 1 ? '' : 's') + '</p></div>' +
       '<div class="statsbox"><div class="grid stats"><div class="stat"><b>' + n + '</b><span>Streams listening</span></div><div class="stat"><b>' + (boot.commands || []).length + '</b><span>Chat commands</span></div><div class="stat"><b>' + (boot.users == null ? '–' : Number(boot.users).toLocaleString('en-US')) + '</b><span>Users with NeilCoins</span></div><div class="stat"><b class="up" id="uptime" role="timer"><span class="nw" id="upA"></span> <span class="nw" id="upB"></span></b><span>Uptime</span></div></div></div>' +
       '<div class="card"><h3>Jump to</h3><div class="row">' + Object.keys(ROUTES).filter(function (k) { return k !== 'home'; }).map(function (k) { return '<a class="btn" href="' + href(k) + '">' + ROUTES[k][0] + ' ' + ROUTES[k][1] + '</a>'; }).join('') + '</div></div>' +
+      '<div class="card"><h3>📊 API Quota Usage</h3><div id="quotaBody">Loading…</div></div>' +
       '<div class="card"><h3>Latest activity</h3><div class="mono" id="act" style="font-size:13px">Loading…</div></div>';
     tickUptime();
     var upT = setInterval(tickUptime, 1000);
     cleanups.push(function () { clearInterval(upT); });
+    loadQuota();
+    var qT = setInterval(loadQuota, 10000);
+    cleanups.push(function () { clearInterval(qT); });
     getJson('/api/logs?since=0').then(function (d) {
       var a = $('act'); if (!a) return;
       a.innerHTML = d.entries.slice(-4).map(function (e) { return '<div class="act">' + logHtml(e.text) + '</div>'; }).join('') || 'No chat activity logged yet.';
@@ -3181,10 +3233,13 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         print(f"[HTTP] {self.command} {route} -> {code}", flush=True)
 
     def _client_ip(self):
-        # Rightmost X-Forwarded-For entry is the one Render's proxy added (the leftmost can be spoofed).
-        forwarded = self.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[-1].strip()
+        # v0.3.6.0: X-Forwarded-For is only believed when TRUST_PROXY is on (a real proxy sits
+        # in front and appends it). Reached directly, any visitor could fake the header and
+        # dodge the login lockout, so the real connection address is used instead.
+        if TRUST_PROXY:
+            forwarded = self.headers.get("X-Forwarded-For", "")
+            if forwarded:
+                return forwarded.split(",")[-1].strip()   # rightmost = the one the proxy added
         return self.client_address[0]
 
     def _is_admin(self):
@@ -3463,19 +3518,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         return f"""
 <div class="frag frag-live"><h1>📡 Live Streams</h1><p class="sub">Manage the streams the bot listens to.</p><div class="lockbar" id="lockbar"></div>
                 <div class="container">
-                    <div class="backup-box">
-                        <h3 style="color: var(--warn); margin-top: 0;">💾 Backup / Restore</h3>
-                        <p style="font-size: 13px; color: var(--muted); margin-top: 0;">
-                            Streams don't survive a redeploy on Render's free tier (fresh container each time).
-                            Copy your current list before redeploying, then paste it back in after — no retyping.
-                        </p>
-                        <button class="copy-btn" onclick="copyBackup()">📋 Copy Current Streams</button>
-                        <div style="margin-top: 15px;">
-                            <textarea id="restoreInput" placeholder='Paste backup JSON here, e.g. {{"VIDEO_ID": {{"label": "Owner"}}}}'></textarea>
-                            <button class="restore-btn" onclick="restoreBackup()">🔄 Restore These Streams</button>
-                        </div>
-                    </div>
-
                     <div class="add-box">
                         <h3 style="color: var(--accent); margin-top: 0;">➕ Add Live Stream</h3>
                         <p style="font-size: 13px; color: var(--muted); margin-top: 0;">
@@ -3627,63 +3669,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                                 refreshLive();
                             }})
                             .catch(e => alert('Error: ' + e));
-                    }}
-
-                    function copyBackup() {{
-                        fetch('/api/streams')
-                            .then(r => r.json())
-                            .then(data => {{
-                                const text = JSON.stringify(data, null, 2);
-                                navigator.clipboard.writeText(text).then(() => {{
-                                    alert('Copied! Paste it somewhere safe before you redeploy.');
-                                }}).catch(() => {{
-                                    // Clipboard API can fail on some mobile browsers — fall back to showing it
-                                    document.getElementById('restoreInput').value = text;
-                                    alert('Could not auto-copy — the JSON is now in the textarea below, copy it manually.');
-                                }});
-                            }})
-                            .catch(e => alert('Error: ' + e));
-                    }}
-
-                    function restoreBackup() {{
-                        const raw = document.getElementById('restoreInput').value.trim();
-                        if (!raw) {{
-                            alert('Paste your backup JSON first!');
-                            return;
-                        }}
-
-                        let parsed;
-                        try {{
-                            parsed = JSON.parse(raw);
-                        }} catch (e) {{
-                            alert('That doesn\\'t look like valid JSON. Paste exactly what Copy Current Streams gave you.');
-                            return;
-                        }}
-
-                        const videoIds = Object.keys(parsed);
-                        if (videoIds.length === 0) {{
-                            alert('No streams found in that JSON.');
-                            return;
-                        }}
-
-                        let completed = 0;
-                        videoIds.forEach(videoId => {{
-                            const label = (parsed[videoId] && parsed[videoId].label) || '';
-                            const channelId = (parsed[videoId] && parsed[videoId].channel_id) || '';
-                            const restoreBody = {{video_id: videoId, label: label}};
-                            if (channelId) restoreBody.channel_id = channelId;
-                            fetch('/api/streams', {{
-                                method: 'POST',
-                                headers: {{'Content-Type': 'application/json'}},
-                                body: JSON.stringify(restoreBody)
-                            }}).finally(() => {{
-                                completed++;
-                                if (completed === videoIds.length) {{
-                                    alert(`Restored ${{videoIds.length}} stream(s)!`);
-                                    refreshLive();
-                                }}
-                            }});
-                        }});
                     }}
                 </script>
                 <script>window.__SAVED_CHANNELS__ = {channels_json};</script>
@@ -4057,6 +4042,15 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         elif route == "/api/monitor/start" and self.command == "POST":
             self._handle_monitor_start()
 
+        elif self.path.split("?")[0] == "/api/quota":
+            body = json.dumps(quota_snapshot()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         elif self.path.split("?")[0] == "/api/leaderboard":
             body = json.dumps({"rows": get_leaderboard_rows()}).encode("utf-8")
             self.send_response(200)
@@ -4411,6 +4405,241 @@ def _next_midnight_pt():
     return (now_pt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+# --- Quota usage ledger (v0.3.6.0) ---------------------------------------
+# Counts the units this bot spends per Google Cloud project (Main / Backup 1 / Backup 2)
+# so the dashboard can show progress bars. Two buckets per project:
+#   "general" = the 10,000-unit daily pool, "search" = the separate search.list allowance.
+# Stored in quota_usage.json (LOCAL ONLY: never pushed to GitHub). The counts are
+# ESTIMATES made from known per-call costs; Google Cloud Console is always the truth.
+# Catch-up: edit the numbers in quota_usage.json while the bot runs; the file is
+# re-read within a couple of seconds when its modified time changes (your edit wins over
+# increments that were not saved yet). The "day" value is the Pacific Time date; if it is
+# not today's PT date the counters reset to 0.
+QUOTA_USAGE_FILE = os.getenv("QUOTA_USAGE_FILE", "quota_usage.json")
+QUOTA_GENERAL_LIMIT = 10000        # units per project per day (search.list has its own 100-call bucket)
+QUOTA_WARN_PERCENT = 80            # bar turns orange ABOVE this
+QUOTA_CRITICAL_PERCENT = 95        # bar turns red ABOVE this
+QUOTA_FLUSH_SECONDS = 10           # how often changed counters are written to disk
+QUOTA_WATCH_SECONDS = 2            # how often the file is checked for a manual edit
+
+# Cost in units of each call the bot makes (search.list is 1 call in its own bucket).
+QUOTA_COST_VIDEOS_LIST = 1
+QUOTA_COST_CHANNELS_LIST = 1
+QUOTA_COST_CHAT_LIST = 5           # liveChatMessages.list
+QUOTA_COST_CHAT_INSERT = 20        # liveChatMessages.insert (a bot reply)
+QUOTA_COST_BAN_INSERT = 200        # liveChatBans.insert (a timeout)
+
+_quota_usage_lock = threading.Lock()
+_quota_usage = {"day": "", "projects": {}}
+_quota_dirty = False
+_quota_last_write = 0.0
+_quota_seen_mtime = None
+_quota_alerted = set()
+_quota_watch_started = False
+
+
+def _quota_today():
+    return datetime.now(_PT_ZONE).strftime("%Y-%m-%d")
+
+
+def _quota_limit(bucket):
+    return QUOTA_GENERAL_LIMIT if bucket == "general" else SEARCH_DEFAULT_DAILY_CALLS
+
+
+def _quota_roll_day_locked():
+    """Reset every counter when the Pacific Time date changes (00:00 PT). Caller holds the lock."""
+    global _quota_dirty
+    today = _quota_today()
+    if _quota_usage.get("day") != today:
+        _quota_usage["day"] = today
+        _quota_usage["projects"] = {}
+        _quota_alerted.clear()
+        _quota_dirty = True
+
+
+def _quota_project_locked(project):
+    _quota_roll_day_locked()
+    proj = _quota_usage["projects"].setdefault(project, {"general": 0, "search": 0})
+    proj.setdefault("general", 0)
+    proj.setdefault("search", 0)
+    return proj
+
+
+def _quota_level(percent):
+    if percent > QUOTA_CRITICAL_PERCENT:
+        return "crit"
+    if percent > QUOTA_WARN_PERCENT:
+        return "warn"
+    return "ok"
+
+
+def _quota_alert_locked(project, bucket, used):
+    """One log line per day when a bar first turns orange / red. Returns the text or None."""
+    level = _quota_level(used * 100.0 / _quota_limit(bucket))
+    if level == "ok" or (project, bucket, level) in _quota_alerted:
+        return None
+    _quota_alerted.add((project, bucket, level))
+    label = "search" if bucket == "search" else "general"
+    return f"Quota meter: {project} {label} quota is {'above 95%' if level == 'crit' else 'above 80%'} ({used}/{_quota_limit(bucket)})."
+
+
+def quota_add(project, bucket="general", units=1):
+    """Add units to a project's bucket and return its new total for today."""
+    global _quota_dirty
+    with _quota_usage_lock:
+        proj = _quota_project_locked(project)
+        proj[bucket] += max(0, int(units))
+        count = proj[bucket]
+        _quota_dirty = True
+        message = _quota_alert_locked(project, bucket, count)
+    if message:
+        add_log(message)
+    return count
+
+
+def quota_get(project, bucket="general"):
+    with _quota_usage_lock:
+        return _quota_project_locked(project)[bucket]
+
+
+def quota_snap_to_limit(project, bucket="general"):
+    """Google really answered quotaExceeded: the bucket is full, whatever our estimate said."""
+    global _quota_dirty
+    with _quota_usage_lock:
+        proj = _quota_project_locked(project)
+        limit = _quota_limit(bucket)
+        if proj[bucket] < limit:
+            proj[bucket] = limit
+            _quota_dirty = True
+
+
+def _quota_read_file_locked():
+    """Load quota_usage.json into memory. True if a usable file was read. Caller holds the lock."""
+    global _quota_seen_mtime
+    try:
+        mtime = os.stat(QUOTA_USAGE_FILE).st_mtime_ns
+    except OSError:
+        return False
+    _quota_seen_mtime = mtime
+    try:
+        with open(QUOTA_USAGE_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        projects = {}
+        for name, values in (raw.get("projects") or {}).items():
+            if not isinstance(values, dict):
+                continue
+            entry = {}
+            for bucket in ("general", "search"):
+                try:
+                    entry[bucket] = max(0, int(values.get(bucket, 0)))
+                except (TypeError, ValueError):
+                    entry[bucket] = 0
+            projects[str(name)] = entry
+        _quota_usage["day"] = str(raw.get("day", ""))
+        _quota_usage["projects"] = projects
+    except Exception as e:
+        add_log(f"Could not read {QUOTA_USAGE_FILE} ({e}); keeping the counts already in memory.")
+        return False
+    _quota_roll_day_locked()
+    return True
+
+
+def _quota_write_locked():
+    global _quota_dirty, _quota_last_write, _quota_seen_mtime
+    tmp_path = QUOTA_USAGE_FILE + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump({"day": _quota_usage["day"], "projects": _quota_usage["projects"]}, f, indent=2)
+        os.replace(tmp_path, QUOTA_USAGE_FILE)     # atomic: a crash can never leave a half-written file
+        _quota_seen_mtime = os.stat(QUOTA_USAGE_FILE).st_mtime_ns
+        _quota_dirty = False
+        _quota_last_write = time.time()
+    except Exception as e:
+        add_log(f"Error saving {QUOTA_USAGE_FILE}: {e}")   # stays dirty, so the next pass retries
+
+
+def quota_flush():
+    with _quota_usage_lock:
+        if _quota_dirty:
+            _quota_write_locked()
+
+
+def _quota_sync_exhausted():
+    """A bucket already at its limit (after a restart or a manual edit) is skipped by the failover right away."""
+    for name, _ in _api_clients:
+        for bucket in ("general", "search"):
+            if quota_get(name, bucket) >= _quota_limit(bucket) and _mark_quota_exhausted(name, bucket):
+                add_log(f"Quota meter: {name} {bucket} bucket is full for today; skipping it until 00:00 PT.")
+
+
+def _quota_watch_loop():
+    global _quota_dirty
+    while True:
+        time.sleep(QUOTA_WATCH_SECONDS)
+        try:
+            reloaded = False
+            with _quota_usage_lock:
+                try:
+                    mtime = os.stat(QUOTA_USAGE_FILE).st_mtime_ns
+                except OSError:
+                    mtime = None
+                if mtime is not None and mtime != _quota_seen_mtime:
+                    if _quota_read_file_locked():
+                        _quota_dirty = False       # a manual edit wins over unsaved increments
+                        reloaded = True
+                else:
+                    _quota_roll_day_locked()
+                    if _quota_dirty and time.time() - _quota_last_write >= QUOTA_FLUSH_SECONDS:
+                        _quota_write_locked()
+            if reloaded:
+                add_log(f"{QUOTA_USAGE_FILE} changed on disk; quota counts reloaded.")
+                _quota_sync_exhausted()
+        except Exception as e:
+            add_log(f"Quota meter watcher error: {e}")
+
+
+def quota_start():
+    """Load today's counts and start the background saver / file watcher (called once from main())."""
+    global _quota_watch_started, _quota_dirty
+    with _quota_usage_lock:
+        loaded = _quota_read_file_locked()
+        _quota_roll_day_locked()
+        if not loaded:
+            _quota_dirty = True
+            _quota_write_locked()
+    _quota_sync_exhausted()
+    if not _quota_watch_started:
+        _quota_watch_started = True
+        threading.Thread(target=_quota_watch_loop, daemon=True, name="quota-watch").start()
+        atexit.register(quota_flush)
+    add_log(f"Quota meter ready ({QUOTA_USAGE_FILE}, local only).")
+
+
+def quota_snapshot():
+    """Rows for the dashboard: one general + one search bar per configured project."""
+    rows = []
+    with _quota_usage_lock:
+        _quota_roll_day_locked()
+        day = _quota_usage["day"]
+        for name, _ in _api_clients:
+            proj = _quota_usage["projects"].get(name, {})
+            for bucket, title in (("general", "Queries per Day"), ("search", "Search Queries per Day")):
+                used = int(proj.get(bucket, 0))
+                limit = _quota_limit(bucket)
+                percent = used * 100.0 / limit
+                rows.append({
+                    "project": name, "bucket": bucket, "label": f"{name} {title}",
+                    "used": used, "limit": limit,
+                    "percent": round(percent, 1), "level": _quota_level(percent),
+                })
+    reset_pt = _next_midnight_pt()
+    return {
+        "day": day, "rows": rows,
+        "reset_at": int(reset_pt.timestamp()),
+        "reset_utc": reset_pt.astimezone(ZoneInfo("UTC")).strftime("%H:%M") + " UTC",
+    }
+
+
 def is_quota_exceeded_error(e):
     return (
         isinstance(e, HttpError)
@@ -4419,7 +4648,7 @@ def is_quota_exceeded_error(e):
     )
 
 
-def call_with_quota_failover(make_request, purpose="API call", bucket="general"):
+def call_with_quota_failover(make_request, purpose="API call", bucket="general", units=1):
     """
     Runs make_request(youtube_client) against Main, then Backup 1, then
     Backup 2, moving on only when a client reports quotaExceeded. Any other
@@ -4431,6 +4660,9 @@ def call_with_quota_failover(make_request, purpose="API call", bucket="general")
     ("<name>:search"), so a used-up search bucket never marks the project's
     normal 10,000-unit bucket (videos.list, live chat, replies) as exhausted.
     Every other caller keeps the default bucket="general" and the old behaviour.
+
+    v0.3.6.0: units = what the call costs; it is added to the project that served it
+    (the quota meter). units=0 means the caller counts the call itself.
     """
     for name, client in _api_clients:
         key = name if bucket == "general" else f"{name}:{bucket}"
@@ -4444,15 +4676,21 @@ def call_with_quota_failover(make_request, purpose="API call", bucket="general")
                 continue  # Still exhausted, skip to the next client
 
         try:
-            return make_request(client)
+            result = make_request(client)
         except HttpError as e:
             if not is_quota_exceeded_error(e):
+                if units > 0:
+                    quota_add(name, bucket, 1)   # v0.3.6.0: a failed request still costs at least 1 point
                 raise
+            quota_snap_to_limit(name, bucket)    # Google says it is full, so the meter shows full
             with _quota_lock:
                 newly_marked = key not in _quota_exhausted_until
                 _quota_exhausted_until[key] = _next_midnight_pt()
             if newly_marked:
                 add_log(f"{name} {bucket} quota exceeded during {purpose}. Switching to next available API client...")
+            continue
+        quota_add(name, bucket, units)           # v0.3.6.0: count the units this call spent
+        return result
 
     wait_seconds, utc_offset_label = seconds_until_next_midnight_pt()
     raise AllQuotasExhausted(wait_seconds, utc_offset_label)
@@ -4472,6 +4710,15 @@ def _client_name(client):
         if c is client:
             return name
     return "API"
+
+
+def _quota_note_reader_error(client, e):
+    """v0.3.6.0: meter bookkeeping for a failed direct liveChatMessages.list call."""
+    name = _client_name(client)
+    if is_quota_exceeded_error(e):
+        quota_snap_to_limit(name, "general")
+    else:
+        quota_add(name, "general", 1)
 
 
 def _quota_is_exhausted(name):
@@ -4573,7 +4820,9 @@ def probe_live_chat_once(live_chat_id):
                 liveChatId=live_chat_id,
                 part="snippet",
             ).execute()
+            quota_add(name, "general", QUOTA_COST_CHAT_LIST)
         except HttpError as e:
+            _quota_note_reader_error(client, e)
             if is_quota_exceeded_error(e):
                 if _mark_quota_exhausted(name):
                     add_log(f"{name} quota exceeded during the live chat probe. Trying the next API client...")
@@ -4592,7 +4841,9 @@ def probe_live_chat_once(live_chat_id):
 
 def sendReplyToLiveChat(liveChatId, message, stream_name="?"):
     """
-    Sends messages using youtube_main (Main project quota). YouTube's
+    Sends a live chat message (20 units). Uses the Main project first and fails over
+    to Backup 1 / Backup 2 when a project's quota runs out (all three are the same
+    bot account, so the message always comes from @ThemeMasterBot). YouTube's
     response to this insert() call includes authorDetails for the bot's
     own post — including isChatModerator/isChatOwner — so every successful
     send doubles as a free, always-current mod-status check. This avoids
@@ -4615,6 +4866,7 @@ def sendReplyToLiveChat(liveChatId, message, stream_name="?"):
                 }
             ).execute(),
             purpose="sendReply",
+            units=QUOTA_COST_CHAT_INSERT,
         )
         add_log(f"Bot replied in '{stream_name}': {message}")
 
@@ -4654,6 +4906,31 @@ def is_bot_moderator(liveChatId):
         return _mod_status_cache.get(liveChatId)
 
 
+_NON_PERMISSION_403_REASONS = {
+    "ratelimitexceeded", "userratelimitexceeded", "quotaexceeded", "dailylimitexceeded",
+    "livechatended", "livechatdisabled", "livechatnotfound",
+}
+
+
+def _http_error_reasons(e):
+    """v0.3.6.0: lower-cased error reasons from a googleapiclient HttpError (empty set if none can be read)."""
+    reasons = set()
+    try:
+        details = getattr(e, "error_details", None)
+        if isinstance(details, list):
+            for d in details:
+                if isinstance(d, dict) and d.get("reason"):
+                    reasons.add(str(d["reason"]).lower())
+        if not reasons:
+            body = json.loads(e.content.decode("utf-8", errors="replace"))
+            for d in body.get("error", {}).get("errors", []):
+                if d.get("reason"):
+                    reasons.add(str(d["reason"]).lower())
+    except Exception:
+        pass
+    return reasons
+
+
 def timeoutUser(liveChatId, userChannelId, duration_seconds, stream_name="?"):
     """
     Times out a user from live chat for duration_seconds using
@@ -4679,6 +4956,7 @@ def timeoutUser(liveChatId, userChannelId, duration_seconds, stream_name="?"):
                 }
             ).execute(),
             purpose="timeoutUser",
+            units=QUOTA_COST_BAN_INSERT,
         )
         add_log(f"Timed out user (channel {userChannelId}) in '{stream_name}' for {duration_seconds}s.")
         with _mod_status_cache_lock:
@@ -4692,7 +4970,9 @@ def timeoutUser(liveChatId, userChannelId, duration_seconds, stream_name="?"):
             reason = str(e) or repr(e)
         add_log(f"Failed to time out user in '{stream_name}': HTTP {status} — {reason}")
 
-        permission_denied = status == 403
+        # v0.3.6.0: only a real permission error means "not a moderator". A 403 can also be a
+        # rate limit or an ended/disabled chat, which must not poison the mod-status cache.
+        permission_denied = status == 403 and not (_http_error_reasons(e) & _NON_PERMISSION_403_REASONS)
         if permission_denied:
             with _mod_status_cache_lock:
                 _mod_status_cache[liveChatId] = False
@@ -5158,12 +5438,13 @@ def start_quiz(stream_key, liveChatId, stream_name):
 
 
 def _award_quiz_coins(userName, userChannelId):
-    coins = load_coins()
-    user_key = make_user_key(userName, userChannelId)
-    record = get_user_record(coins, user_key, display_name=userName)
-    record['balance'] += QUIZ_REWARD
-    save_coins(coins)
-    return record['balance']
+    with _coins_transaction():   # v0.3.6.0: atomic load -> change -> save
+        coins = load_coins()
+        user_key = make_user_key(userName, userChannelId)
+        record = get_user_record(coins, user_key, display_name=userName)
+        record['balance'] += QUIZ_REWARD
+        save_coins(coins)
+        return record['balance']
 
 
 def handle_quiz_answer(userName, userChannelId, lower_msg, liveChatId, last_reply_time, COOLDOWN_SECONDS, stream_name, video_id):
@@ -5258,10 +5539,12 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         )
 
     lower_msg = message_text.lower()
+    # v0.3.6.0: commands with arguments match on the FIRST WORD only, so "!airhorn" no longer triggers "!ai".
+    cmd_word = lower_msg.split(maxsplit=1)[0] if lower_msg else ""
     is_command = (
         lower_msg in ["hello", "hi", "hey", "!revertical", "!random", "!rand", "!commands", "!help", "e",
                       "!coins", "!resetcoins", "!leaderboard", "!quiz", "!angryrevertical"]
-        or lower_msg.startswith(("!chatmbr", "!ai", "!gamble", "!giftpoint"))
+        or cmd_word in ("!chatmbr", "!ai", "!gamble", "!giftcoins", "!giftpoint")
         or lower_msg == "!say" or lower_msg.startswith("!say ")
         or _is_quiz_answer_command(lower_msg)
     )
@@ -5294,7 +5577,7 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         return time.time()
 
     elif lower_msg in ["!revertical"]:
-        sendReplyToLiveChat(liveChatId, f"dawg WHO said “revertical” 😭✌️", stream_name=stream_name)
+        sendReplyToLiveChat(liveChatId, "dawg WHO said “revertical” 😭✌️", stream_name=stream_name)
         return time.time()
 
     elif lower_msg in ["!random", "!rand"]:
@@ -5325,12 +5608,12 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         return time.time()
 
     elif lower_msg in ["!commands", "!help"]:
-        cmd_url = "https://youtube-livestream-chatbot.onrender.com/commands"
+        cmd_url = f"{CHAT_LINK_BASE_URL}/commands"
         sendReplyToLiveChat(liveChatId, f"{userName} -> The bot commands are available at {cmd_url}", stream_name=stream_name)
         return time.time()
 
     elif lower_msg in ["e"]:
-        sendReplyToLiveChat(liveChatId, f"E", stream_name=stream_name)
+        sendReplyToLiveChat(liveChatId, "E", stream_name=stream_name)
         return time.time()
 
     # --- !say command (v0.2.8.1) ---
@@ -5353,8 +5636,9 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         sendReplyToLiveChat(liveChatId, say_text, stream_name=stream_name)
         return time.time()
 
-    elif lower_msg.startswith(("!chatmbr", "!ai")):
-        query = message_text[8:].strip() if lower_msg.startswith("!chatmbr") else message_text[3:].strip()
+    elif cmd_word in ("!chatmbr", "!ai"):
+        _ai_parts = message_text.split(maxsplit=1)
+        query = _ai_parts[1].strip() if len(_ai_parts) > 1 else ""
 
         if not query:
             sendReplyToLiveChat(liveChatId, f"{userName} Please provide a query! Usage: !chatmbr <question> or !ai <question>", stream_name=stream_name)
@@ -5385,14 +5669,16 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
                 return time.time()
 
     elif lower_msg == "!coins":
-        coins = load_coins()
-        user_key = make_user_key(userName, userChannelId)
-        record = get_user_record(coins, user_key, display_name=userName)
-        save_coins(coins)  # Persist in case this created a brand-new user record
-        sendReplyToLiveChat(liveChatId, f"{userName} has {record['balance']} NeilCoins.", stream_name=stream_name)
+        with _coins_transaction():
+            coins = load_coins()
+            user_key = make_user_key(userName, userChannelId)
+            record = get_user_record(coins, user_key, display_name=userName)
+            save_coins(coins)  # Persist in case this created a brand-new user record
+            balance = record['balance']
+        sendReplyToLiveChat(liveChatId, f"{userName} has {balance} NeilCoins.", stream_name=stream_name)
         return time.time()
 
-    elif lower_msg.startswith("!gamble"):
+    elif cmd_word == "!gamble":
         parts = message_text.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip().lstrip('-').isdigit():
             sendReplyToLiveChat(liveChatId, f"{userName} Usage: !gamble <number> (e.g. !gamble 50)", stream_name=stream_name)
@@ -5403,38 +5689,36 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
             sendReplyToLiveChat(liveChatId, f"{userName} Bet must be a positive number!", stream_name=stream_name)
             return time.time()
 
-        coins = load_coins()
-        user_key = make_user_key(userName, userChannelId)
-        record = get_user_record(coins, user_key, display_name=userName)
+        # v0.3.6.0: the whole load -> change -> save runs under one lock so two streams
+        # can't overwrite each other's balance. The chat reply is sent AFTER the lock is
+        # released, so a slow YouTube call never blocks other coin commands.
+        with _coins_transaction():
+            coins = load_coins()
+            user_key = make_user_key(userName, userChannelId)
+            record = get_user_record(coins, user_key, display_name=userName)
 
-        if record['balance'] == 0:
-            if record.get('resetcoins_uses', 0) < RESETCOINS_MAX_USES:
-                sendReplyToLiveChat(liveChatId, f"{userName}, you have 0 NeilCoins — use !resetcoins to get some back, or try !quiz to earn more.", stream_name=stream_name)
+            if record['balance'] == 0:
+                if record.get('resetcoins_uses', 0) < RESETCOINS_MAX_USES:
+                    reply = f"{userName}, you have 0 NeilCoins — use !resetcoins to get some back, or try !quiz to earn more."
+                else:
+                    reply = f"{userName}, you have 0 NeilCoins and no !resetcoins left — wait for someone to !giftcoins you, or try !quiz to earn some."
+            elif bet > record['balance']:
+                reply = f"{userName} You only have {record['balance']} NeilCoins — can't bet {bet}!"
+            elif random.choice([True, False]):
+                record['balance'] += bet
+                reply = f"🎉 {userName} gambled {bet} and WON! New balance: {record['balance']} NeilCoins."
             else:
-                sendReplyToLiveChat(liveChatId, f"{userName}, you have 0 NeilCoins and no !resetcoins left — wait for someone to giftpoint you, or try !quiz to earn some.", stream_name=stream_name)
+                record['balance'] -= bet
+                reply = f"💀 {userName} gambled {bet} and LOST! New balance: {record['balance']} NeilCoins."
             save_coins(coins)
-            return time.time()
 
-        if bet > record['balance']:
-            sendReplyToLiveChat(liveChatId, f"{userName} You only have {record['balance']} NeilCoins — can't bet {bet}!", stream_name=stream_name)
-            save_coins(coins)
-            return time.time()
-
-        won = random.choice([True, False])
-        if won:
-            record['balance'] += bet
-            sendReplyToLiveChat(liveChatId, f"🎉 {userName} gambled {bet} and WON! New balance: {record['balance']} NeilCoins.", stream_name=stream_name)
-        else:
-            record['balance'] -= bet
-            sendReplyToLiveChat(liveChatId, f"💀 {userName} gambled {bet} and LOST! New balance: {record['balance']} NeilCoins.", stream_name=stream_name)
-
-        save_coins(coins)
+        sendReplyToLiveChat(liveChatId, reply, stream_name=stream_name)
         return time.time()
 
-    elif lower_msg.startswith("!giftpoint"):
+    elif cmd_word in ("!giftcoins", "!giftpoint"):   # v0.3.6.0: !giftcoins is the main name, !giftpoint stays as an alias
         parts = message_text.split(maxsplit=2)
         if len(parts) < 3 or not parts[2].strip().isdigit():
-            sendReplyToLiveChat(liveChatId, f"{userName} Usage: !giftpoint @Username <points>", stream_name=stream_name)
+            sendReplyToLiveChat(liveChatId, f"{userName} Usage: !giftcoins @Username <coins>", stream_name=stream_name)
             return time.time()
 
         target_raw = parts[1].strip()
@@ -5449,103 +5733,94 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         clean_sender = userName.lstrip('@').strip().lower()
 
         if clean_target == clean_sender:
-            sendReplyToLiveChat(liveChatId, f"{userName} You can't giftpoint yourself!", stream_name=stream_name)
+            sendReplyToLiveChat(liveChatId, f"{userName} You can't gift coins to yourself!", stream_name=stream_name)
             return time.time()
 
-        coins = load_coins()
-        sender_key = make_user_key(userName, userChannelId)
-        sender_record = get_user_record(coins, sender_key, display_name=userName)
+        with _coins_transaction():
+            coins = load_coins()
+            sender_key = make_user_key(userName, userChannelId)
+            sender_record = get_user_record(coins, sender_key, display_name=userName)
 
-        if sender_record['balance'] == 0:
-            if sender_record.get('resetcoins_uses', 0) < RESETCOINS_MAX_USES:
-                sendReplyToLiveChat(liveChatId, f"{userName}, you have 0 NeilCoins — use !resetcoins to get some back, or try !quiz to earn more.", stream_name=stream_name)
+            # Only gift to users who already have a real account (i.e. they've
+            # chatted at least once, tied to an actual channel ID). This closes
+            # an exploit where !giftcoins could conjure a brand-new coin account
+            # for any typed name — including names nobody could ever claim —
+            # effectively creating coins out of thin air.
+            target_key = None
+            for key, rec in coins.items():
+                stored_name_clean = rec.get('name', '').lstrip('@').strip().lower()
+                if stored_name_clean == clean_target:
+                    target_key = key
+                    break
+
+            if sender_record['balance'] == 0:
+                if sender_record.get('resetcoins_uses', 0) < RESETCOINS_MAX_USES:
+                    reply = f"{userName}, you have 0 NeilCoins — use !resetcoins to get some back, or try !quiz to earn more."
+                else:
+                    reply = f"{userName}, you have 0 NeilCoins and no !resetcoins left — wait for someone to !giftcoins you, or try !quiz to earn some."
+                save_coins(coins)
+            elif gift_amount > sender_record['balance']:
+                reply = f"{userName} You only have {sender_record['balance']} NeilCoins — can't gift {gift_amount}!"
+                save_coins(coins)
+            elif target_key is None:
+                reply = f"{userName} Couldn't find a user named '{target_raw}'. They must send !gamble or !coins first!"
+                save_coins(coins)
             else:
-                sendReplyToLiveChat(liveChatId, f"{userName}, you have 0 NeilCoins and no !resetcoins left — wait for someone to giftpoint you, or try !quiz to earn some.", stream_name=stream_name)
-            save_coins(coins)
-            return time.time()
+                target_record = coins[target_key]
+                sender_record['balance'] -= gift_amount     # both sides change in one atomic step
+                target_record['balance'] += gift_amount
+                save_coins(coins)
+                reply = f"🎁 {userName} gifted {gift_amount} NeilCoins to {target_record['name']}!"
 
-        if gift_amount > sender_record['balance']:
-            sendReplyToLiveChat(liveChatId, f"{userName} You only have {sender_record['balance']} NeilCoins — can't gift {gift_amount}!", stream_name=stream_name)
-            save_coins(coins)
-            return time.time()
-
-        # Only gift to users who already have a real account (i.e. they've
-        # chatted at least once, tied to an actual channel ID). This closes
-        # an exploit where !giftpoint could conjure a brand-new coin account
-        # for any typed name — including names nobody could ever claim —
-        # effectively creating coins out of thin air.
-        target_key = None
-        for key, rec in coins.items():
-            stored_name_clean = rec.get('name', '').lstrip('@').strip().lower()
-            if stored_name_clean == clean_target:
-                target_key = key
-                break
-
-        if target_key is None:
-            sendReplyToLiveChat(liveChatId, f"{userName} Couldn't find a user named '{target_raw}'. They must send !gamble or !coins first!", stream_name=stream_name)
-            save_coins(coins)
-            return time.time()
-
-        target_record = coins[target_key]
-
-        sender_record['balance'] -= gift_amount
-        target_record['balance'] += gift_amount
-        save_coins(coins)
-
-        sendReplyToLiveChat(liveChatId, f"🎁 {userName} gifted {gift_amount} NeilCoins to {target_record['name']}!", stream_name=stream_name)
+        sendReplyToLiveChat(liveChatId, reply, stream_name=stream_name)
         return time.time()
 
     elif lower_msg == "!resetcoins":
-        coins = load_coins()
-        user_key = make_user_key(userName, userChannelId)
-        record = get_user_record(coins, user_key)
+        with _coins_transaction():
+            coins = load_coins()
+            user_key = make_user_key(userName, userChannelId)
+            record = get_user_record(coins, user_key)
 
-        if record['balance'] != 0:
-            sendReplyToLiveChat(liveChatId, f"{userName} !resetcoins only works when your balance is exactly 0 (you have {record['balance']}).", stream_name=stream_name)
+            if record['balance'] != 0:
+                reply = f"{userName} !resetcoins only works when your balance is exactly 0 (you have {record['balance']})."
+            elif record.get('resetcoins_uses', 0) >= RESETCOINS_MAX_USES:
+                reply = f"{userName} You've already used !resetcoins {RESETCOINS_MAX_USES} times — no more resets for you!"
+            else:
+                record['balance'] += RESETCOINS_GRANT
+                record['resetcoins_uses'] = record.get('resetcoins_uses', 0) + 1
+                uses_left = RESETCOINS_MAX_USES - record['resetcoins_uses']
+                reply = f"{userName} got +{RESETCOINS_GRANT} NeilCoins! Balance: {record['balance']} ({uses_left} reset(s) left)."
             save_coins(coins)
-            return time.time()
 
-        if record.get('resetcoins_uses', 0) >= RESETCOINS_MAX_USES:
-            sendReplyToLiveChat(liveChatId, f"{userName} You've already used !resetcoins {RESETCOINS_MAX_USES} times — no more resets for you!", stream_name=stream_name)
-            save_coins(coins)
-            return time.time()
-
-        record['balance'] += RESETCOINS_GRANT
-        record['resetcoins_uses'] = record.get('resetcoins_uses', 0) + 1
-        save_coins(coins)
-
-        uses_left = RESETCOINS_MAX_USES - record['resetcoins_uses']
-        sendReplyToLiveChat(liveChatId, f"{userName} got +{RESETCOINS_GRANT} NeilCoins! Balance: {record['balance']} ({uses_left} reset(s) left).", stream_name=stream_name)
+        sendReplyToLiveChat(liveChatId, reply, stream_name=stream_name)
         return time.time()
 
     elif lower_msg == "!angryrevertical":
-        coins = load_coins()
-        user_key = make_user_key(userName, userChannelId)
-        record = get_user_record(coins, user_key, display_name=userName)
+        with _coins_transaction():
+            coins = load_coins()
+            user_key = make_user_key(userName, userChannelId)
+            record = get_user_record(coins, user_key, display_name=userName)
 
-        if record['balance'] > ANGRYREVERTICAL_PENALTY:
-            record['balance'] -= ANGRYREVERTICAL_PENALTY
-            save_coins(coins)
-            sendReplyToLiveChat(
-                liveChatId,
-                f"dawg WHO said “angryrevertical” 😭✌️🥀 was it {userName}!? "
-                f"That's it, imma lose {ANGRYREVERTICAL_PENALTY:,} NeilCoins. "
-                f"New balance: {record['balance']}",
-                stream_name=stream_name
-            )
-        else:
-            save_coins(coins)  # Persist in case this created a brand-new user record
-            sendReplyToLiveChat(
-                liveChatId,
-                f"dawg WHO said “angryrevertical” 😭✌️🥀 was it {userName}!? "
-                f"Wait, u have {record['balance']} NeilCoins???? "
-                f"Ohhh, I won't lose {ANGRYREVERTICAL_PENALTY:,} NeilCoins for now",
-                stream_name=stream_name
-            )
+            if record['balance'] > ANGRYREVERTICAL_PENALTY:
+                record['balance'] -= ANGRYREVERTICAL_PENALTY
+                reply = (
+                    f"dawg WHO said “angryrevertical” 😭✌️🥀 was it {userName}!? "
+                    f"That's it, imma lose {ANGRYREVERTICAL_PENALTY:,} NeilCoins. "
+                    f"New balance: {record['balance']}"
+                )
+            else:
+                reply = (
+                    f"dawg WHO said “angryrevertical” 😭✌️🥀 was it {userName}!? "
+                    f"Wait, u have {record['balance']} NeilCoins???? "
+                    f"Ohhh, I won't lose {ANGRYREVERTICAL_PENALTY:,} NeilCoins for now"
+                )
+            save_coins(coins)   # also persists a brand-new user record
+
+        sendReplyToLiveChat(liveChatId, reply, stream_name=stream_name)
         return time.time()
 
     elif lower_msg == "!leaderboard":
-        theme_master = "https://youtube-livestream-chatbot.onrender.com/leaderboard"
+        theme_master = f"{CHAT_LINK_BASE_URL}/leaderboard"
         sendReplyToLiveChat(liveChatId, f"{userName} -> The leaderboard is available at {theme_master}", stream_name=stream_name)
         return time.time()
 
@@ -5965,6 +6240,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                         liveChatId=liveChatId,
                         part="snippet"
                     ).execute()
+                    quota_add(_client_name(active_youtube_backup), "general", QUOTA_COST_CHAT_LIST)
                     next_page_token = response.get('nextPageToken')
                     add_log(f"Anchored '{stream_name}' to API live edge.")
                     _stop_wait(stop_flag, 5)
@@ -5977,6 +6253,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                 }
 
                 response = active_youtube_backup.liveChatMessages().list(**request_args).execute()
+                quota_add(_client_name(active_youtube_backup), "general", QUOTA_COST_CHAT_LIST)
                 next_page_token = response.get('nextPageToken')
                 polling_millis = response.get('pollingIntervalMillis', 5000)
                 consecutive_api_failures = 0  # Reset on successful poll
@@ -5997,6 +6274,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                 _stop_wait(stop_flag, max(polling_millis / 1000.0, 10.0))
 
         except HttpError as e:
+            _quota_note_reader_error(active_youtube_backup, e)
             if stop_flag.is_set():
                 break
             gone_reason = chat_gone_description(e)
@@ -6173,7 +6451,6 @@ INNERTUBE_ENABLED = os.getenv("INNERTUBE_ENABLED", "1").strip().lower() not in (
 _mon_lock = threading.RLock()
 _mon_videos = {}          # video_id -> record (state: candidate | tracked | ordinary | ended)
 _mon_channels = {}        # channel_id -> provider schedule + status info
-_mon_search_counts = {}   # (PT date, project name) -> search.list requests actually sent
 _mon_search_block_until = 0.0
 _mon_next_search_at = 0.0
 _mon_logged_once = set()
@@ -6548,13 +6825,7 @@ def _mon_note_search_call(project):
     At 100 sent requests the project is capped locally until 00:00 PT and the
     failover moves on; a real 403 quotaExceeded remains authoritative.
     """
-    day = datetime.now(_PT_ZONE).strftime("%Y-%m-%d")
-    with _mon_lock:
-        key = (day, project)
-        count = _mon_search_counts.get(key, 0) + 1
-        _mon_search_counts[key] = count
-        for k in [k for k in _mon_search_counts if k[0] != day]:
-            del _mon_search_counts[k]
+    count = quota_add(project, "search", 1)   # v0.3.6.0: the persistent quota ledger replaces the old in-memory counter
     if count >= SEARCH_DEFAULT_DAILY_CALLS and _mark_quota_exhausted(project, "search"):
         add_log(f"Monitor: {project} has sent {count} search.list requests today "
                 f"(limit {SEARCH_DEFAULT_DAILY_CALLS}); using the next project until 00:00 PT.")
@@ -6579,7 +6850,7 @@ def _mon_search_discover(channel_id, event_type):
             type="video", maxResults=50
         ).execute()
 
-    resp = call_with_quota_failover(request, "livestream fallback search", bucket="search")
+    resp = call_with_quota_failover(request, "livestream fallback search", bucket="search", units=0)   # counted in request()
     ids = []
     for item in resp.get("items", []):
         ident = item.get("id")
@@ -7310,8 +7581,7 @@ def monitor_status_snapshot():
                 "search_note": ch.get("search_note", ""),
                 "last_found": ch.get("last_found"), "broadcasts": casts,
             })
-        day = datetime.now(_PT_ZONE).strftime("%Y-%m-%d")
-        search_today = {name: _mon_search_counts.get((day, name), 0) for name, _ in _api_clients}
+        search_today = {name: quota_get(name, "search") for name, _ in _api_clients}
         search_next = _mon_next_search_at if _mon_next_search_at > now else None
         down_until = _mon_innertube_probe_at if _mon_innertube_tripped else None
         recovering = bool(_mon_innertube_recovering_until and now < _mon_innertube_recovering_until)
@@ -7335,6 +7605,8 @@ def main():
     add_log("=" * 60)
     add_log("🤖 YouTube Bot Starting...")
     add_log("=" * 60)
+
+    quota_start()   # v0.3.6.0: load today's quota counts and start the saver / file watcher
 
     # Log whenever ThemeMasterChat has to fall back to a channel ID entered on /live
     # (i.e. ThemeMasterChat's automatic lookups failed for that video).
