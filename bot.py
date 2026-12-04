@@ -2317,7 +2317,7 @@ CHANNEL_UI_JS = r"""
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.6.0"
+BOT_VERSION = "0.3.6.1"
 
 # v0.3.6.0: base address used in chat links (!commands, !leaderboard). YouTube chat will not make the
 # raw SillyDev address (http://IP:port) clickable, so this defaults to the old onrender.com address,
@@ -2761,11 +2761,11 @@ __CHANNEL_CSS__
   function loadQuota() {
     getJson('/api/quota').then(function (q) {
       var b = $('quotaBody'); if (!b) return;
-      var left = Math.max(0, q.reset_at - Date.now() / 1000), h = Math.floor(left / 3600), m = Math.floor((left % 3600) / 60);
+      var left = Math.max(0, q.reset_at - Date.now() / 1000), mins = Math.ceil(left / 60), h = Math.floor(mins / 60), m = mins % 60;
       b.innerHTML = q.rows.map(function (r) {
         return '<div class="qrow"><div class="qtitle">' + esc(r.label) + '</div><div class="qbar"><div class="qfill q-' + r.level + '" style="width:' + Math.min(100, r.percent) + '%"></div></div>' +
           '<div class="qmeta"><span>' + Number(r.used).toLocaleString('en-US') + '</span><span>' + r.percent.toFixed(1) + '%</span><span>' + Number(r.limit).toLocaleString('en-US') + '</span></div></div>';
-      }).join('') + '<div class="sub" style="margin:0">Resets at 00:00 PT (' + esc(q.reset_utc) + ') · in ' + h + 'h ' + m + 'm</div>';
+      }).join('') + '<div class="sub" style="margin:0">Resets at 00:00 PT (' + esc(q.reset_utc) + ') · ' + (mins > 0 ? 'in ' + h + 'h ' + m + 'm' : 'Resetting…') + '</div>';
     }).catch(function () { var b = $('quotaBody'); if (b) b.textContent = 'Could not load quota usage.'; });
   }
 
@@ -7425,8 +7425,10 @@ def _mon_verify_due():
 def _mon_admit():
     now = time.time()
     with _mon_lock:
+        # v0.3.6.1: dismissed records are included here too, so a stream removed from the Live tab and
+        # then re-added BY HAND is recognised as manual (it used to stay "Listening" and count toward the cap).
         cands = [(v, r) for v, r in _mon_videos.items()
-                 if r.get("state") == "tracked" and r.get("verified_at") and not r.get("dismissed") and not r.get("manual")]
+                 if r.get("state") == "tracked" and r.get("verified_at") and not r.get("manual")]
     if not cands:
         return
     streams = load_streams()
@@ -7434,7 +7436,8 @@ def _mon_admit():
         entry = streams.get(vid)
         if isinstance(entry, dict) and not entry.get("auto"):
             rec["manual"] = True                  # added/edited by hand on the Live tab: the monitor never touches it
-        elif rec.get("auto_added") and entry is None:
+            rec.pop("dismissed", None)
+        elif rec.get("auto_added") and entry is None and not rec.get("dismissed"):
             rec["dismissed"] = True               # removed from the Live tab: don't re-add until Start listener is tapped
             add_log(f"📡 Monitor: '{rec.get('title') or vid}' ({vid}) was removed from the Live tab — it will not be re-added unless you tap Start listener on the Channels tab.")
     cands = [(v, r) for v, r in cands if not r.get("manual") and not r.get("dismissed")]
