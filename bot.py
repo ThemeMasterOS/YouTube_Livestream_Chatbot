@@ -2338,12 +2338,14 @@ CHANNEL_UI_JS = r"""
 # ---------------------------------------------------------------------------
 BOT_VERSION = "0.3.7.0"
 
-# v0.3.6.0: base address used in chat links (!commands, !leaderboard). YouTube chat will not make the
-# raw SillyDev address (http://IP:port) clickable, so this defaults to the old onrender.com address,
-# which now redirects to SillyDev. Override with CHAT_LINK_BASE_URL in .env (no trailing slash needed).
+# v0.3.7.0: CHAT_LINK_BASE_URL has NO default. It is the public address of YOUR dashboard, used for the
+# links !commands and !leaderboard post in chat (no trailing slash needed). YouTube chat only makes
+# https:// links clickable, so a plain http://IP:port address works but is not clickable. While it is
+# empty (or does not start with http:// or https://) those two commands tell viewers the page isn't set up.
 # v0.3.6.0: set TRUST_PROXY=1 in .env only when a reverse proxy (nginx, Cloudflare...) is in front of the bot.
 TRUST_PROXY = os.getenv("TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
-CHAT_LINK_BASE_URL = (os.getenv("CHAT_LINK_BASE_URL") or "https://youtube-livestream-chatbot.onrender.com").strip().rstrip("/")
+_chat_link_raw = os.getenv("CHAT_LINK_BASE_URL", "").strip()
+CHAT_LINK_BASE_URL = _chat_link_raw.rstrip("/") if _chat_link_raw.lower().startswith(("http://", "https://")) else ""
 BOT_STARTED_AT = time.time()
 DASHBOARD_PAGES = ("home", "commands", "leaderboard", "logs", "channels", "live", "moderation", "themes")
 
@@ -5654,6 +5656,15 @@ def chatmbr_startup_notice():
     add_log(f"ChatMBR is not set up: !ai and !chatmbr are disabled. Get started in ChatMBR today: {CHATMBR_REPO_URL}")
 
 
+def chat_link_startup_notice():
+    """v0.3.7.0: one log line at startup when !commands / !leaderboard have no page to link to."""
+    if CHAT_LINK_BASE_URL:
+        return
+    if _chat_link_raw:
+        add_log("CHAT_LINK_BASE_URL must start with http:// or https:// - !commands and !leaderboard stay off until it does.")
+    add_log("CHAT_LINK_BASE_URL is not set: !commands and !leaderboard have no page to link to. Set it to your dashboard's address in .env.")
+
+
 def _chatmbr_note_first_attempt():
     global _chatmbr_attempt_logged
     if not _chatmbr_attempt_logged:
@@ -5756,6 +5767,9 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         return time.time()
 
     elif lower_msg in ["!commands", "!help"]:
+        if not CHAT_LINK_BASE_URL:
+            sendReplyToLiveChat(liveChatId, f"{userName} The commands page isn't set up yet. Ask the owner of this bot!", stream_name=stream_name)
+            return time.time()
         cmd_url = f"{CHAT_LINK_BASE_URL}/commands"
         sendReplyToLiveChat(liveChatId, f"{userName} -> The bot commands are available at {cmd_url}", stream_name=stream_name)
         return time.time()
@@ -5973,8 +5987,11 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         return time.time()
 
     elif lower_msg == "!leaderboard":
-        theme_master = f"{CHAT_LINK_BASE_URL}/leaderboard"
-        sendReplyToLiveChat(liveChatId, f"{userName} -> The leaderboard is available at {theme_master}", stream_name=stream_name)
+        if not CHAT_LINK_BASE_URL:
+            sendReplyToLiveChat(liveChatId, f"{userName} The leaderboard page isn't set up yet. Ask the owner of this bot!", stream_name=stream_name)
+            return time.time()
+        leaderboard_url = f"{CHAT_LINK_BASE_URL}/leaderboard"
+        sendReplyToLiveChat(liveChatId, f"{userName} -> The leaderboard is available at {leaderboard_url}", stream_name=stream_name)
         return time.time()
 
     elif lower_msg == "!quiz":
@@ -7764,6 +7781,7 @@ def main():
 
     quota_start()   # v0.3.6.0: load today's quota counts and start the saver / file watcher
     chatmbr_startup_notice()   # v0.3.7.0
+    chat_link_startup_notice() # v0.3.7.0
     update_check_start()       # v0.3.7.0: background check for a newer version.json
 
     # Log whenever ThemeMasterChat has to fall back to a channel ID entered on /live

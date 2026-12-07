@@ -84,6 +84,7 @@ Copy `.env.example` to `.env` and uncomment what you need. Useful ones:
 | Setting | What it does |
 |---|---|
 | `CHATMBR_API_URL` | Turns on `!ai` / `!chatmbr` (see above) |
+| `CHAT_LINK_BASE_URL` | Public address of your dashboard, used for the `!commands` and `!leaderboard` chat links (off until set) |
 | `BOT_NAME` | Name shown on the dashboard (default: YouTube Livestream Bot) |
 | `BLOCKED_BOTS_EXTRA` | More chat bots to ignore, comma-separated. Already ignored: nightbot, streamelements, streamlabs, botrix |
 | `UPDATE_CHECK` | Set to `0` to turn off the update check |
