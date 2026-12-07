@@ -1,0 +1,6 @@
+{
+  "version": "0.3.7.0",
+  "released": "2026-12-06",
+  "notes": "ChatMBR now needs CHATMBR_API_URL, new BOT_NAME and BLOCKED_BOTS_EXTRA settings, and an update check.",
+  "url": "https://github.com/ThemeMasterOS/YouTube_Livestream_Chatbot"
+}

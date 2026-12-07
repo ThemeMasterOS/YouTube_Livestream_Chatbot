@@ -60,9 +60,27 @@ CONNECT_MIN_SPACING = _env_number("CONNECT_MIN_SPACING", 2.0, float, 0.0)  # sec
 # ChatMBR (!chatmbr / !ai) endpoint and tone. CHATMBR_PERSONALITY is one of
 # friendly | energetic | professional | funny; anything else falls back to
 # friendly, which is also the server's own default.
-# CHATMBR_API_URL can be overridden in .env (e.g. to switch between Vercel and SillyDev).
-CHATMBR_API_URL = os.getenv("CHATMBR_API_URL", "https://chatmbr-bot.vercel.app/api/chat").strip()
+# v0.3.7.0: CHATMBR_API_URL has NO default any more. Set it in .env to your own ChatMBR
+# address (see https://github.com/ThemeMasterOS/chatmbr-bot). While it is empty, or does not
+# start with http:// or https://, !chatmbr and !ai are disabled and viewers are told so.
+_chatmbr_raw_url = os.getenv("CHATMBR_API_URL", "").strip()
+CHATMBR_API_URL = _chatmbr_raw_url if _chatmbr_raw_url.lower().startswith(("http://", "https://")) else ""
+CHATMBR_ENABLED = bool(CHATMBR_API_URL)
+CHATMBR_REPO_URL = "https://github.com/ThemeMasterOS/chatmbr-bot"
 CHATMBR_PERSONALITIES = ("friendly", "energetic", "professional", "funny")
+
+# v0.3.7.0: the name shown on the dashboard and in the moderator request. BOT_NAME in .env
+# overrides it (use your bot's channel handle, e.g. BOT_NAME=ThemeMasterBot, because it is also
+# used as "@name" in the moderator request).
+_bot_name_env = os.getenv("BOT_NAME", "").strip()
+BOT_NAME = _bot_name_env or "YouTube Livestream Bot"
+
+# v0.3.7.0: chat bots this bot ignores (a case-insensitive part of the sender's name or handle).
+# Add your own with BLOCKED_BOTS_EXTRA in .env, comma-separated, e.g. BLOCKED_BOTS_EXTRA=mybotname,otherbot
+BLOCKED_BOTS_DEFAULT = ("nightbot", "streamelements", "streamlabs", "botrix")
+BLOCKED_BOTS_EXTRA = tuple(
+    n for n in (part.strip().lstrip("@").lower() for part in os.getenv("BLOCKED_BOTS_EXTRA", "").split(",")) if n
+)
 CONNECT_QUEUE_LOG_THRESHOLD = 5  # seconds; log "got a slot" only if the wait was longer than this
 
 
@@ -330,7 +348,8 @@ DEFAULT_TIMEOUT_MESSAGE = "{userName}, you have been timed out for {duration} fo
 DEFAULT_REMINDER_MESSAGE = "{userName}, reminder: please don't spam."
 DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE = "{userName}, you have been timed out for {duration} for saying bad words."
 DEFAULT_BLOCKLIST_REMINDER_MESSAGE = "{userName}, reminder: don't say bad words."
-MOD_REQUEST_MESSAGE = "Hey, can you add @ThemeMasterBot as a moderator? I can time out viewers who spam or use blocked words."
+_mod_request_who = f"@{BOT_NAME.lstrip('@')}" if _bot_name_env else "this bot"
+MOD_REQUEST_MESSAGE = f"Hey, can you add {_mod_request_who} as a moderator? I can time out viewers who spam or use blocked words."
 
 # --- GitHub-backed persistence (optional off-server backup) ---
 # On SillyDev the local disk survives restarts, so the local JSON files are the
@@ -341,7 +360,7 @@ MOD_REQUEST_MESSAGE = "Hey, can you add @ThemeMasterBot as a moderator? I can ti
 # GitHub is the durable off-server copy. Generic enough to
 # back both streams_config.json and coins_config.json.
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")            # Personal access token, "repo" scope
-GITHUB_REPO = os.getenv("GITHUB_REPO")              # e.g. "ThemeMasterEXE/youtube-livestream-chatbot"
+GITHUB_REPO = os.getenv("GITHUB_REPO")              # e.g. "yourname/your-bot-repo"
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 GITHUB_API_BASE = "https://api.github.com"
 
@@ -1954,7 +1973,7 @@ CHANNEL_UI_HTML = r"""
                     <div class="chmodal" role="dialog" aria-modal="true" aria-labelledby="chDlgTitle">
                         <h3 id="chDlgTitle">Add Channel ID</h3>
                         <label for="chDlgName">Display name <span class="chhint">(Optional but Recommended to prevent confusion)</span></label>
-                        <input type="text" id="chDlgName" maxlength="60" autocomplete="off" placeholder="e.g. Neil's main channel">
+                        <input type="text" id="chDlgName" maxlength="60" autocomplete="off" placeholder="e.g. My main channel">
                         <label for="chDlgInput">Handle or Channel ID</label>
                         <input type="text" id="chDlgInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="@handle or UC... (24 characters)">
                         <p class="chhelp">
@@ -2317,7 +2336,7 @@ CHANNEL_UI_JS = r"""
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.6.1"
+BOT_VERSION = "0.3.7.0"
 
 # v0.3.6.0: base address used in chat links (!commands, !leaderboard). YouTube chat will not make the
 # raw SillyDev address (http://IP:port) clickable, so this defaults to the old onrender.com address,
@@ -2353,7 +2372,7 @@ DASHBOARD_SHELL_HTML = (r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>ThemeMasterBot</title>
+<title>__BOT_NAME__</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=__VERSION__">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=__VERSION__">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=__VERSION__">
@@ -2440,6 +2459,7 @@ h1{font-size:26px;margin:0 0 4px;letter-spacing:-.02em}
 .qbar{height:12px;border-radius:999px;background:var(--line);overflow:hidden}
 .qfill{height:100%;border-radius:999px;transition:width .4s}
 .q-ok{background:var(--ok)}.q-warn{background:var(--warn)}.q-crit{background:var(--bad)}
+.upd{background:var(--surface);border:1px solid var(--warn);border-left:6px solid var(--warn);border-radius:12px;padding:12px 14px;margin-bottom:14px;font-size:14px}.upd a{display:inline-block;margin-top:6px;font-weight:600}
 .qmeta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:4px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:var(--shadow);margin-bottom:16px}
 .card h3{margin:0 0 10px;font-size:15px}
@@ -2593,7 +2613,7 @@ __CHANNEL_CSS__
 <body>
 <div class="app" id="app">
   <aside class="side">
-    <div class="brand"><i>T</i><div>ThemeMasterBot<small>Dashboard v__VERSION__</small></div></div>
+    <div class="brand"><i>__BOT_INITIAL__</i><div>__BOT_NAME__<small>Dashboard v__VERSION__</small></div></div>
     <nav id="nav" aria-label="Main"></nav>
     <div class="sudo" id="sudo"><div class="st" id="sudoSt" role="status">🔒 Read-only</div><button id="sudoBtn" type="button">🔒 Sudo mode</button></div>
   </aside>
@@ -2676,8 +2696,8 @@ __CHANNEL_CSS__
       var off = act.getBoundingClientRect().left - nv.getBoundingClientRect().left + nv.scrollLeft;
       nv.scrollLeft = Math.max(0, off - (nv.clientWidth - act.offsetWidth) / 2);
     }
-    if (ROUTES[k]) { document.title = ROUTES[k][1] + ' - ThemeMasterBot'; ROUTES[k][2](); }
-    else { document.title = '404 - ThemeMasterBot'; render404(); }
+    if (ROUTES[k]) { document.title = ROUTES[k][1] + ' - ' + (boot.botName || 'Bot'); ROUTES[k][2](); }
+    else { document.title = '404 - ' + (boot.botName || 'Bot'); render404(); }
     applyLock();
     window.scrollTo(0, 0);
   }
@@ -2758,6 +2778,14 @@ __CHANNEL_CSS__
     return d;
   }
 
+  function updBanner() {
+    var u = boot.update; if (!u || !u.version) return '';
+    var href = (typeof u.url === 'string' && u.url.indexOf('https://github.com/') === 0) ? u.url : '';
+    return '<div class="upd"><b>🆕 Update available: v' + esc(u.version) + '</b> (you are running v' + esc(boot.version) + ')' +
+      (u.notes ? '<div class="sub" style="margin:4px 0 0">' + esc(u.notes) + '</div>' : '') +
+      (href ? '<a href="' + esc(href) + '" target="_blank" rel="noopener">View on GitHub</a>' : '') + '</div>';
+  }
+
   function loadQuota() {
     getJson('/api/quota').then(function (q) {
       var b = $('quotaBody'); if (!b) return;
@@ -2771,7 +2799,7 @@ __CHANNEL_CSS__
 
   function renderHome() {
     var n = boot.listening || 0;
-    view.innerHTML = '<div class="hero"><h1>Welcome back, Theme Master</h1><p class="sub" style="margin:0"><span class="dot"></span>Bot online · listening to ' + n + ' stream' + (n === 1 ? '' : 's') + '</p></div>' +
+    view.innerHTML = updBanner() + '<div class="hero"><h1>Welcome back</h1><p class="sub" style="margin:0"><span class="dot"></span>Bot online · listening to ' + n + ' stream' + (n === 1 ? '' : 's') + '</p></div>' +
       '<div class="statsbox"><div class="grid stats"><div class="stat"><b>' + n + '</b><span>Streams listening</span></div><div class="stat"><b>' + (boot.commands || []).length + '</b><span>Chat commands</span></div><div class="stat"><b>' + (boot.users == null ? '–' : Number(boot.users).toLocaleString('en-US')) + '</b><span>Users with NeilCoins</span></div><div class="stat"><b class="up" id="uptime" role="timer"><span class="nw" id="upA"></span> <span class="nw" id="upB"></span></b><span>Uptime</span></div></div></div>' +
       '<div class="card"><h3>Jump to</h3><div class="row">' + Object.keys(ROUTES).filter(function (k) { return k !== 'home'; }).map(function (k) { return '<a class="btn" href="' + href(k) + '">' + ROUTES[k][0] + ' ' + ROUTES[k][1] + '</a>'; }).join('') + '</div></div>' +
       '<div class="card"><h3>📊 API Quota Usage</h3><div id="quotaBody">Loading…</div></div>' +
@@ -3041,7 +3069,7 @@ __CHANNEL_CSS__
 </script>
 </body>
 </html>
-""").replace("__CHANNEL_CSS__", _theme_css(CHANNEL_UI_CSS)).replace("__VERSION__", BOT_VERSION)
+""").replace("__CHANNEL_CSS__", _theme_css(CHANNEL_UI_CSS)).replace("__VERSION__", BOT_VERSION).replace("__BOT_NAME__", html_lib.escape(BOT_NAME)).replace("__BOT_INITIAL__", html_lib.escape(BOT_NAME[:1].upper() or "B"))
 
 
 # ---------------------------------------------------------------------------
@@ -3437,7 +3465,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         boot = {
             "version": BOT_VERSION, "admin": self._is_admin(), "sudoRequired": bool(ADMIN_PASSWORD),
             "startedAt": BOT_STARTED_AT, "serverNow": time.time(),
-            "commands": DASHBOARD_COMMANDS, "startCoins": DEFAULT_STARTING_COINS,
+            "commands": dashboard_commands_for_boot(), "startCoins": DEFAULT_STARTING_COINS,
+            "botName": BOT_NAME, "update": update_info_for_boot(),
             "listening": listening, "users": users, "legacy": legacy, "notFound": status == 404,
         }
         data = json.dumps(boot).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
@@ -4377,7 +4406,7 @@ else:
 # exhausted-state is shared across every stream thread. Once a client hits
 # quotaExceeded it is skipped by everyone until the next 00:00 PT reset.
 # NOTE: Backup tokens must be authorized with the same bot account
-# (@ThemeMasterBot) so replies/timeouts come from the bot's own channel.
+# so replies/timeouts come from the bot's own channel.
 class AllQuotasExhausted(Exception):
     """Raised when Main, Backup 1 and Backup 2 have all hit their daily quota."""
     def __init__(self, wait_seconds, utc_offset_label):
@@ -4640,6 +4669,101 @@ def quota_snapshot():
     }
 
 
+# --- Update check (v0.3.7.0) ----------------------------------------------
+# Reads a small version.json from the bot's GitHub repo at startup and about once a day, and
+# tells the owner when a newer version exists (one log line + a banner on the dashboard Home
+# page). It only INFORMS: nothing is downloaded or run. Turn it off with UPDATE_CHECK=0, or
+# point UPDATE_CHECK_URL at your own fork's version.json. The file is treated as untrusted:
+# only a plain version number, a short plain-text note and a github.com link are ever used.
+UPDATE_CHECK_ENABLED = os.getenv("UPDATE_CHECK", "1").strip().lower() not in ("0", "false", "no", "off")
+UPDATE_CHECK_URL = (os.getenv("UPDATE_CHECK_URL") or
+                    "https://raw.githubusercontent.com/ThemeMasterOS/YouTube_Livestream_Chatbot/main/version.json").strip()
+UPDATE_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+UPDATE_REPO_URL = "https://github.com/ThemeMasterOS/YouTube_Livestream_Chatbot"
+
+_update_lock = threading.Lock()
+_update_info = None            # {"version", "released", "notes", "url"} while a newer version exists
+_update_logged_version = None
+_update_error_logged = False
+
+
+def _parse_version(text):
+    """'0.3.7.0' -> (0, 3, 7, 0). None if it isn't a plain dotted number (2-4 parts)."""
+    text = str(text).strip().lstrip("vV")
+    if not re.fullmatch(r"\d{1,4}(\.\d{1,4}){1,3}", text):
+        return None
+    parts = [int(p) for p in text.split(".")]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _clean_update_text(value, limit):
+    text = "".join(ch for ch in str(value or "") if ch.isprintable()).strip()
+    return text[:limit]
+
+
+def check_for_update_once():
+    """One check. Never raises: any problem is logged once and the bot carries on."""
+    global _update_info, _update_logged_version, _update_error_logged
+    try:
+        req = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "Mozilla/5.0"})
+        if not UPDATE_CHECK_URL.lower().startswith("https://"):
+            raise ValueError("UPDATE_CHECK_URL must start with https://")
+        with urllib.request.urlopen(req, timeout=8) as response:
+            if not str(response.geturl()).lower().startswith("https://"):   # a redirect must stay on https too
+                raise ValueError("the update address redirected to a non-https page")
+            raw = response.read(20000).decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        latest = _parse_version(data.get("version"))
+        current = _parse_version(BOT_VERSION)
+        if latest is None or current is None:
+            raise ValueError("version.json has no valid \"version\" value")
+        _update_error_logged = False
+        if latest > current:
+            url = str(data.get("url") or "")
+            if not url.startswith("https://github.com/"):
+                url = UPDATE_REPO_URL
+            info = {
+                "version": _clean_update_text(data.get("version"), 20).lstrip("vV"),
+                "released": _clean_update_text(data.get("released"), 20),
+                "notes": _clean_update_text(data.get("notes"), 200),
+                "url": url,
+            }
+            with _update_lock:
+                _update_info = info
+            if _update_logged_version != info["version"]:
+                _update_logged_version = info["version"]
+                add_log(f"Update available: v{info['version']} (you are running v{BOT_VERSION}). {url}")
+        else:
+            with _update_lock:
+                _update_info = None
+    except Exception as e:
+        if not _update_error_logged:
+            _update_error_logged = True
+            add_log(f"Update check skipped ({e}).")
+
+
+def _update_check_loop():
+    while True:
+        check_for_update_once()
+        time.sleep(UPDATE_CHECK_INTERVAL_SECONDS)
+
+
+def update_check_start():
+    """Called once from main(). Runs in a background thread so startup is never delayed."""
+    if not UPDATE_CHECK_ENABLED:
+        add_log("Update check is off (UPDATE_CHECK=0).")
+        return
+    if not UPDATE_CHECK_URL.lower().startswith("https://"):
+        add_log("Update check skipped: UPDATE_CHECK_URL must start with https://")
+        return
+    threading.Thread(target=_update_check_loop, daemon=True, name="update-check").start()
+
+
+def update_info_for_boot():
+    with _update_lock:
+        return dict(_update_info) if _update_info else None
+
+
 def is_quota_exceeded_error(e):
     return (
         isinstance(e, HttpError)
@@ -4843,7 +4967,7 @@ def sendReplyToLiveChat(liveChatId, message, stream_name="?"):
     """
     Sends a live chat message (20 units). Uses the Main project first and fails over
     to Backup 1 / Backup 2 when a project's quota runs out (all three are the same
-    bot account, so the message always comes from @ThemeMasterBot). YouTube's
+    bot account, so the message always comes from the bot's own channel). YouTube's
     response to this insert() call includes authorDetails for the bot's
     own post — including isChatModerator/isChatOwner — so every successful
     send doubles as a free, always-current mod-status check. This avoids
@@ -4884,8 +5008,6 @@ def sendReplyToLiveChat(liveChatId, message, stream_name="?"):
 
 
 # --- Moderation: bot identity + moderator-status cache ---
-BOT_CHANNEL_ID = "UCFLh_LNE-OSPRl1rwxB48rQ"  # @ThemeMasterBot
-
 # liveChatId -> bool. Populated as a side effect of sendReplyToLiveChat()
 # reading its own message's authorDetails — NOT via a separate API call,
 # since liveChatModerators().list() requires the caller to be the channel
@@ -5520,6 +5642,32 @@ def handle_quiz_answer(userName, userChannelId, lower_msg, liveChatId, last_repl
     return last_reply_time  # throttled, or a hint suppressed by the cooldown
 
 
+_chatmbr_attempt_logged = False
+
+
+def chatmbr_startup_notice():
+    """v0.3.7.0: one log line at startup when ChatMBR is not set up."""
+    if CHATMBR_ENABLED:
+        return
+    if _chatmbr_raw_url:
+        add_log("CHATMBR_API_URL must start with http:// or https:// - ChatMBR stays disabled until it does.")
+    add_log(f"ChatMBR is not set up: !ai and !chatmbr are disabled. Get started in ChatMBR today: {CHATMBR_REPO_URL}")
+
+
+def _chatmbr_note_first_attempt():
+    global _chatmbr_attempt_logged
+    if not _chatmbr_attempt_logged:
+        _chatmbr_attempt_logged = True
+        add_log("A viewer tried !ai but ChatMBR is not set up (see the startup log for how to enable it).")
+
+
+def dashboard_commands_for_boot():
+    """The /commands list; the ChatMBR row is hidden while ChatMBR is not set up."""
+    if CHATMBR_ENABLED:
+        return DASHBOARD_COMMANDS
+    return [c for c in DASHBOARD_COMMANDS if "chatmbr" not in c[0].lower()]
+
+
 def process_command(userName, userChannelId, message_text, liveChatId, last_reply_time, BLOCKED_BOTS, COOLDOWN_SECONDS, stream_name="?", video_id=None, is_moderator=False, is_owner=False, recent_messages=None):
     """Processes commands coming from either ThemeMasterChat or backup API."""
     clean_name = userName.lower().replace('@', '')
@@ -5637,6 +5785,11 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
         return time.time()
 
     elif cmd_word in ("!chatmbr", "!ai"):
+        if not CHATMBR_ENABLED:
+            # v0.3.7.0: ChatMBR isn't configured. Tell the viewer; log once per run (no username).
+            _chatmbr_note_first_attempt()
+            sendReplyToLiveChat(liveChatId, f"{userName} The owner of this bot hasn't set up ChatMBR yet.", stream_name=stream_name)
+            return time.time()
         _ai_parts = message_text.split(maxsplit=1)
         query = _ai_parts[1].strip() if len(_ai_parts) > 1 else ""
 
@@ -6028,7 +6181,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
             if _stop_wait(stop_flag, delay):
                 return
 
-    BLOCKED_BOTS = {"nightbot", "streamelements", "moobot", "streamlabs", "thememasterbot", "nabatchatbot", "windows243remastered"}
+    BLOCKED_BOTS = set(BLOCKED_BOTS_DEFAULT) | set(BLOCKED_BOTS_EXTRA)   # v0.3.7.0
     COOLDOWN_SECONDS = 10
     last_reply_time = 0
 
@@ -7610,6 +7763,8 @@ def main():
     add_log("=" * 60)
 
     quota_start()   # v0.3.6.0: load today's quota counts and start the saver / file watcher
+    chatmbr_startup_notice()   # v0.3.7.0
+    update_check_start()       # v0.3.7.0: background check for a newer version.json
 
     # Log whenever ThemeMasterChat has to fall back to a channel ID entered on /live
     # (i.e. ThemeMasterChat's automatic lookups failed for that video).

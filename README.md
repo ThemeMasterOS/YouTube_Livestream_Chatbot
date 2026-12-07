@@ -12,10 +12,11 @@ Free to use, fork, and modify.
 
 - Listens to one or more YouTube live chats simultaneously
 - Custom chat commands (`!commands`, `!help`, `!leaderboard`, and more — fully customizable in `bot.py`)
-- `!ai` / `!chatmbr` command powered by an AI chat API (optional, requires separate setup — see `chat.js`)
-- Primary connection via [ThemeMasterChat](https://github.com/ThemeMasterOS/ThemeMasterChat) (a pytchat fork, imported as `pytchat`) (0 quota cost), with optional YouTube Data API fallback if it fails
+- `!ai` / `!chatmbr` command powered by your own ChatMBR (optional — see [Optional: ChatMBR](#optional-chatmbr-ai--chatmbr) below)
+- Primary connection via [ThemeMasterChat](https://github.com/ThemeMasterOS/ThemeMasterChat) (a pytchat fork, imported as `pytchat`) (0 quota cost), with an automatic YouTube Data API fallback if it fails (it uses your Main project's quota unless you add backup projects)
 - Web dashboard at `/live` to add, label, and manage streams
 - Automatic token refresh — no need to re-login every time you restart the bot
+- Update notice: the bot checks this repo's `version.json` and tells you when a newer version exists (turn off with `UPDATE_CHECK=0`)
 
 ---
 
@@ -46,11 +47,11 @@ For a more detailed, beginner-friendly walkthrough, see `How to make your own bo
 
 ---
 
-## Optional: Backup API Fallback
+## Optional: Backup Projects (extra quota for the API fallback)
 
-By default, the bot only needs **one** set of credentials (`client_secret.json` + `token.json`) to run. This is completely optional — if you don't configure them, the bot runs fine on ThemeMasterChat alone.
+If ThemeMasterChat has issues, the bot falls back to the YouTube Data API automatically. With only the Main credentials (`client_secret.json` + `token.json`), that fallback uses your **Main** project's quota, which it shares with the bot's replies.
 
-Backups exist so that if ThemeMasterChat has issues, the bot can fall back to the YouTube Data API using a **separate** Google Cloud project's quota, instead of eating into your main project's quota:
+Backup projects are optional. They give the fallback its own, **separate** Google Cloud project quota, so it doesn't eat into your main project's quota:
 
 | Slot | Files needed | Required? |
 |---|---|---|
@@ -60,11 +61,37 @@ Backups exist so that if ThemeMasterChat has issues, the bot can fall back to th
 
 To set up a backup, create a **second** (and/or third) OAuth client in Google Cloud Console — can be a separate project if you want fully separate quota — rename the downloaded file accordingly, and run `token_generator.py` again, choosing option `2` or `3`.
 
-If any backup's files are missing, the bot detects this automatically at startup, logs that it's skipping that fallback, and continues running normally with whatever is configured.
+If any backup's files are missing, the bot detects this automatically at startup, logs that it's skipping that backup, and continues running normally with whatever is configured.
 
 ---
 
-## Deploying (e.g. Render)
+## Optional: ChatMBR (`!ai` / `!chatmbr`)
+
+`!ai` and `!chatmbr` are **off by default**. They need your own ChatMBR (it uses your own Groq API key, so the usage limits are yours). Follow the guide in the ChatMBR repo: [SETUP_CHATMBR.md](https://github.com/ThemeMasterOS/chatmbr-bot/blob/main/SETUP_CHATMBR.md), then add this line to your `.env`:
+
+```
+CHATMBR_API_URL=https://your-project.vercel.app/api/chat
+```
+
+Until it is set, the bot logs a notice at startup and replies "The owner of this bot hasn't set up ChatMBR yet." when a viewer tries the command.
+
+---
+
+## Settings (`.env`)
+
+Copy `.env.example` to `.env` and uncomment what you need. Useful ones:
+
+| Setting | What it does |
+|---|---|
+| `CHATMBR_API_URL` | Turns on `!ai` / `!chatmbr` (see above) |
+| `BOT_NAME` | Name shown on the dashboard (default: YouTube Livestream Bot) |
+| `BLOCKED_BOTS_EXTRA` | More chat bots to ignore, comma-separated. Already ignored: nightbot, streamelements, streamlabs, botrix |
+| `UPDATE_CHECK` | Set to `0` to turn off the update check |
+| `ADMIN_PASSWORD` | Password for editing in the dashboard |
+
+---
+
+## Deploying to a hosting platform (e.g. SillyDev, Render)
 
 `auth.py` also supports reading credentials from environment variables (`TOKEN`, `TOKEN_BACKUP`, `TOKEN_BACKUP2`) as a fallback if the token files aren't present on disk — useful for hosting platforms where you can't easily upload files but can set secret environment variables. Each variable should contain the full contents of the matching `token.json` file as text.
 
@@ -83,6 +110,8 @@ If any backup's files are missing, the bot detects this automatically at startup
 | `thememasterchat_manual_channel_patch.py` | Lets you enter a channel ID manually if the automatic lookups fail. Required by `bot.py` |
 | `pytchat_oembed_patch.py` | Patch used by the original pytchat version only. Not needed by `bot.py` |
 | `requirements.txt` | Python dependencies |
+| `.env.example` | Template for your `.env` settings |
+| `version.json` | Latest version number, read by the bot's update check |
 | `How to make your own bot.txt` | Full beginner setup guide |
 
 ---

@@ -134,10 +134,12 @@ STEP 5: GENERATE YOUR TOKEN
    called token.json will appear in your folder. This saves your
    login so you won't need to repeat this step every time.
 
-NOTE: Backup 1 and Backup 2 (options 2 and 3) are OPTIONAL. They're
-only needed if you want an extra fallback in case the main chat
-connection has issues. Most people can skip these — the bot works
-fine with just the Main token.
+NOTE: Backup 1 and Backup 2 (options 2 and 3) are OPTIONAL. If the
+main chat connection has issues, the bot falls back to the YouTube
+Data API using your Main project (shared quota with the bot's
+replies). Backups just give that fallback its own separate quota.
+Most people can skip these — the bot works fine with just the Main
+token.
 
 
 --------------------------------------------------------
@@ -166,6 +168,27 @@ From there you can:
 
 Leave the Command Prompt window open while you're live — closing
 it will stop the bot.
+
+
+--------------------------------------------------------
+STEP 8 (OPTIONAL): TURN ON !ai (ChatMBR)
+--------------------------------------------------------
+
+The !ai and !chatmbr commands are OFF until you set up your own
+ChatMBR. Skip this step if you don't want them.
+
+1. Follow the setup guide here:
+      https://github.com/ThemeMasterOS/chatmbr-bot
+   (open the file called SETUP_CHATMBR.md)
+
+2. Copy the file ".env.example" to ".env" in your bot folder, then
+   add this line with your own address:
+      CHATMBR_API_URL=https://your-project.vercel.app/api/chat
+
+3. Restart the bot. Type !ai hello in your stream chat to test.
+
+Until it is set up, the bot just tells viewers that the owner hasn't
+set up ChatMBR yet.
 
 
 --------------------------------------------------------
