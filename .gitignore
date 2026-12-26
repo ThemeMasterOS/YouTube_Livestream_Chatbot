@@ -40,3 +40,12 @@ bot_logs.jsonl.tmp
 
 # Quota Usage
 quota_usage.json
+
+# Crash diagnostics (v0.3.7.1)
+crash_traces*.txt
+bot_running.flag
+
+# Viewer and moderation data (never commit these)
+coins_config.json
+channels_config.json
+moderation_config.json

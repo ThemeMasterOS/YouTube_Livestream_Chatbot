@@ -1,4 +1,6 @@
 import os
+import signal
+import faulthandler
 import copy
 import gc
 import json
@@ -22,6 +24,46 @@ from collections import deque
 from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+# --- Crash diagnostics (v0.3.7.1) ------------------------------------------
+# A segmentation fault (exit code 139) kills Python instantly, so no traceback can print. faulthandler
+# writes the Python stack of every thread to crash_traces.txt when that happens, and each start adds a
+# header line, so the entry under the last header belongs to that run. This runs before the third-party
+# imports below on purpose, so a crash while loading a library is caught too.
+BOT_VERSION = "0.3.7.1"
+
+CRASH_FILE = "crash_traces.txt"
+CRASH_FILE_OLD = "crash_traces.old.txt"
+CRASH_FILE_MAX_BYTES = 1024 * 1024
+RUNNING_MARKER_FILE = "bot_running.flag"      # exists while the bot runs; removed on a clean exit
+_CRASH_HEADER_PREFIX = "=== Bot started "
+PREVIOUS_RUN_UNCLEAN = os.path.exists(RUNNING_MARKER_FILE)
+PREVIOUS_RUN_CRASHED = False
+_crash_file_handle = None                     # must stay open for faulthandler to use it
+
+
+def _start_crash_diagnostics():
+    global PREVIOUS_RUN_CRASHED, _crash_file_handle
+    try:
+        if os.path.exists(CRASH_FILE):
+            size = os.path.getsize(CRASH_FILE)
+            with open(CRASH_FILE, "rb") as f:
+                f.seek(max(0, size - 65536))
+                tail = f.read().decode("utf-8", errors="replace")
+            last_header = tail.rfind(_CRASH_HEADER_PREFIX)
+            PREVIOUS_RUN_CRASHED = last_header >= 0 and "Fatal Python error" in tail[last_header:]
+            if size > CRASH_FILE_MAX_BYTES:
+                os.replace(CRASH_FILE, CRASH_FILE_OLD)
+        _crash_file_handle = open(CRASH_FILE, "a", encoding="utf-8")
+        stamp = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S")
+        _crash_file_handle.write(f"{_CRASH_HEADER_PREFIX}{stamp} UTC (v{BOT_VERSION}) ===\n")
+        _crash_file_handle.flush()
+        faulthandler.enable(file=_crash_file_handle, all_threads=True)
+    except Exception as e:
+        print(f"Could not start crash diagnostics: {e}", flush=True)
+
+
+_start_crash_diagnostics()
+
 from dotenv import load_dotenv
 load_dotenv()
 from googleapiclient.discovery import build
@@ -266,7 +308,9 @@ def thememasterchat_stop_means_ended(chat):
 # --- YouTube API "chat is gone" reasons -------------------------------
 # (HTTP status, API error reason) -> text for the log. Any of these means the
 # live chat cannot be read, so the listener stops immediately (no 3-strike wait).
+# Only used for READING chat (the probe and API polling), never for sending.
 _CHAT_GONE_REASONS = {
+    (403, "forbidden"): "YouTube says this chat can't be read anymore (forbidden): the stream may have ended or gone private",
     (403, "liveChatEnded"): "YouTube reports the live chat has ended (liveChatEnded)",
     (403, "liveChatDisabled"): "the live chat is disabled (liveChatDisabled)",
     (404, "liveChatNotFound"): "the live chat no longer exists (liveChatNotFound)",
@@ -344,10 +388,20 @@ ANGRYREVERTICAL_PENALTY = 1000
 MODERATION_FILE = "moderation_config.json"
 DEFAULT_SPAM_THRESHOLD = 3
 DEFAULT_TIMEOUT_SECONDS = 300
-DEFAULT_TIMEOUT_MESSAGE = "{userName}, you have been timed out for {duration} for spamming."
-DEFAULT_REMINDER_MESSAGE = "{userName}, reminder: please don't spam."
-DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE = "{userName}, you have been timed out for {duration} for saying bad words."
-DEFAULT_BLOCKLIST_REMINDER_MESSAGE = "{userName}, reminder: don't say bad words."
+DEFAULT_TIMEOUT_MESSAGE = "{userName} -> You have been timed out for {duration}. Reason: Spamming."
+DEFAULT_WARNING_MESSAGE = "{userName} -> PLEASE don't spam. It's annoying. (Warning)"
+DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE = "{userName} -> You have been timed out for {duration}. Reason: Using blocked words."
+DEFAULT_BLOCKLIST_WARNING_MESSAGE = "{userName} -> PLEASE don't use blocked words. It's annoying. (Warning)"
+# v0.3.7.1: saved text that EXACTLY equals one of the four old defaults is updated to the new default
+# when the moderation file is loaded. Anything you customised is never touched.
+_OLD_DEFAULT_MESSAGES = {
+    "{userName}, you have been timed out for {duration} for spamming.": DEFAULT_TIMEOUT_MESSAGE,
+    "{userName}, reminder: please don't spam.": DEFAULT_WARNING_MESSAGE,
+    "{userName}, you have been timed out for {duration} for saying bad words.": DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE,
+    "{userName}, reminder: don't say bad words.": DEFAULT_BLOCKLIST_WARNING_MESSAGE,
+}
+# v0.3.7.1: repeats of the same message only count as spam when they all fall inside this window.
+SPAM_WINDOW_SECONDS = _env_number("SPAM_WINDOW_SECONDS", 60, int, 1)
 _mod_request_who = f"@{BOT_NAME.lstrip('@')}" if _bot_name_env else "this bot"
 MOD_REQUEST_MESSAGE = f"Hey, can you add {_mod_request_who} as a moderator? I can time out viewers who spam or use blocked words."
 
@@ -1047,6 +1101,25 @@ def get_user_record(coins, user_key, display_name=None):
     return coins[user_key]
 
 
+# Infinite balances: set "balance": "infinity" by hand in the coins JSON. The string is what gets saved.
+def _balance(record):
+    """Balance for comparing and ranking: float('inf') when infinite, else the stored integer."""
+    value = record.get('balance', 0)
+    if isinstance(value, str) and value.strip().lower() == "infinity":
+        return float('inf')
+    return value
+
+
+def _show_balance(record):
+    return "∞" if _balance(record) == float('inf') else record.get('balance', 0)
+
+
+def _change_balance(record, delta):
+    """Add delta (may be negative). Infinite balances never change."""
+    if _balance(record) != float('inf'):
+        record['balance'] += delta
+
+
 # --- Moderation helpers ---
 
 def _default_stream_moderation():
@@ -1055,7 +1128,7 @@ def _default_stream_moderation():
         "spam_threshold": DEFAULT_SPAM_THRESHOLD,
         "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
         "timeout_message": DEFAULT_TIMEOUT_MESSAGE,
-        "reminder_message": DEFAULT_REMINDER_MESSAGE,
+        "warning_message": DEFAULT_WARNING_MESSAGE,
     }
 
 
@@ -1065,7 +1138,7 @@ def _default_blocklist_category(name=""):
         "words": [],
         "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
         "timeout_message": DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE,
-        "reminder_message": DEFAULT_BLOCKLIST_REMINDER_MESSAGE,
+        "warning_message": DEFAULT_BLOCKLIST_WARNING_MESSAGE,
         "exceptions": [],
     }
 
@@ -1087,6 +1160,28 @@ _moderation_cache_time = 0
 _moderation_cache_lock = threading.Lock()
 
 
+def _migrate_moderation_messages(config):
+    """v0.3.7.1: "reminder_message" became "warning_message", and old default texts get the new defaults.
+    Only the All-Streams settings and the blocklist categories are touched (per-stream overrides no longer
+    have messages). Returns True when something changed."""
+    changed = False
+    groups = [config.get("all_streams")] + list((config.get("blocklist_categories") or {}).values())
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        if "reminder_message" in group:
+            if "warning_message" not in group:
+                group["warning_message"] = group["reminder_message"]
+            del group["reminder_message"]
+            changed = True
+        for key in ("timeout_message", "warning_message"):
+            value = group.get(key)
+            if value in _OLD_DEFAULT_MESSAGES:
+                group[key] = _OLD_DEFAULT_MESSAGES[value]
+                changed = True
+    return changed
+
+
 def load_moderation():
     global _moderation_cache, _moderation_cache_time
 
@@ -1102,6 +1197,13 @@ def load_moderation():
         config["streams"] = {}
     if "all_streams" not in config:
         config["all_streams"] = _default_stream_moderation()
+
+    if _migrate_moderation_messages(config):
+        try:
+            save_moderation(config)
+            add_log("Moderation messages updated to the Warning wording (your custom messages were kept).")
+        except Exception as e:
+            add_log(f"Could not save the updated moderation messages: {e}")
 
     with _moderation_cache_lock:
         _moderation_cache = config
@@ -1833,13 +1935,13 @@ def get_oldest_log_id():
 def get_leaderboard_rows():
     """Top 50 users as plain dicts for /api/leaderboard. Ranking uses the stored integers; "balance" is returned as a decimal string."""
     coins = load_coins()
-    ranked = sorted(coins.values(), key=lambda r: r.get('balance', 0), reverse=True)[:50]
+    ranked = sorted(coins.values(), key=_balance, reverse=True)[:50]
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     return [
         {
             "rank": medals.get(i, f"#{i}"),
             "name": r.get('name', 'Unknown'),
-            "balance": str(r.get('balance', 0)),   # decimal string: JSON numbers above 2**53 lose digits in browsers
+            "balance": str(_show_balance(r)),   # decimal string: JSON numbers above 2**53 lose digits in browsers
             "resets": f"{r.get('resetcoins_uses', 0)}/{RESETCOINS_MAX_USES}",
         }
         for i, r in enumerate(ranked, start=1)
@@ -1864,8 +1966,6 @@ _login_attempts = {}
 _login_lock = threading.Lock()
 SUDO_AUTH_ROUTES = ("/api/auth/login", "/api/auth/logout")
 
-if not ADMIN_PASSWORD:
-    print("⚠️ ADMIN_PASSWORD is not set: sudo mode is OFF, so /channels + /live + /moderation are OPEN to anyone who can reach the dashboard. Set ADMIN_PASSWORD to require a password.", flush=True)
 
 
 def _sudo_sign(expiry):
@@ -2336,7 +2436,6 @@ CHANNEL_UI_JS = r"""
 # The shell is a plain (non-f) string; __BOOT__ becomes JSON (admin flag, commands, counts).
 # Channels, Live and Moderation are served as fragments (/_view/channels, /_view/live, /_view/moderation) and run inside the shell.
 # ---------------------------------------------------------------------------
-BOT_VERSION = "0.3.7.0"
 
 # v0.3.7.0: CHAT_LINK_BASE_URL has NO default. It is the public address of YOUR dashboard, used for the
 # links !commands and !leaderboard post in chat (no trailing slash needed). YouTube chat only makes
@@ -3750,8 +3849,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     <td role="cell"><label class="cell-label ctl" for="md-en-{i}">Enabled<span class="vh"> {vid}</span></label><input type="checkbox" id="md-en-{i}" class="mod-enabled" data-video-id="{vid}" {checked}></td>
                     <td role="cell"><label class="cell-label ctl" for="md-th-{i}">Spam threshold (repeats in a row)<span class="vh"> {vid}</span></label><input type="number" id="md-th-{i}" class="mod-threshold" data-video-id="{vid}" value="{esc(settings.get('spam_threshold', DEFAULT_SPAM_THRESHOLD))}" min="1" style="width:60px;"></td>
                     <td role="cell"><label class="cell-label ctl" for="md-du-{i}">Timeout duration<span class="vh"> {vid}</span></label><input type="number" id="md-du-{i}" class="mod-duration" data-video-id="{vid}" value="{esc(settings.get('timeout_seconds', DEFAULT_TIMEOUT_SECONDS))}" min="1" style="width:80px;"> sec</td>
-                    <td role="cell"><label class="cell-label ctl" for="md-tm-{i}">Timeout message<span class="vh"> {vid}</span></label><textarea id="md-tm-{i}" class="mod-timeout-msg" data-video-id="{vid}" style="min-height:40px;">{esc(settings.get('timeout_message', DEFAULT_TIMEOUT_MESSAGE))}</textarea></td>
-                    <td role="cell"><label class="cell-label ctl" for="md-rm-{i}">Reminder message<span class="vh"> {vid}</span></label><textarea id="md-rm-{i}" class="mod-reminder-msg" data-video-id="{vid}" style="min-height:40px;">{esc(settings.get('reminder_message', DEFAULT_REMINDER_MESSAGE))}</textarea></td>
                     <td role="cell"><span class="cell-label" aria-hidden="true">Actions</span><div class="row btns"><button class="save-btn" onclick="saveStreamSettings('{js_arg(video_id)}')">Save</button></div></td>
                 </tr>
                 """
@@ -3770,8 +3867,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     <input type="number" class="cat-duration" value="{esc(category.get('timeout_seconds', DEFAULT_TIMEOUT_SECONDS))}" min="1">
                     <label>Timeout message (use {{userName}} and {{duration}})</label>
                     <textarea class="cat-timeout-msg">{esc(category.get('timeout_message', DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE))}</textarea>
-                    <label>Reminder message (use {{userName}})</label>
-                    <textarea class="cat-reminder-msg">{esc(category.get('reminder_message', DEFAULT_BLOCKLIST_REMINDER_MESSAGE))}</textarea>
+                    <label>Warning message (use {{userName}})</label>
+                    <textarea class="cat-warning-msg">{esc(category.get('warning_message', category.get('reminder_message', DEFAULT_BLOCKLIST_WARNING_MESSAGE)))}</textarea>
                     <button class="save-btn" onclick="saveBlocklistCategory('{js_arg(cat_id)}')">Save Category</button>
                     <button class="exc-btn" onclick="openExceptions('{js_arg(cat_id)}')">Exceptions ({len(category.get('exceptions') or [])})</button>
                     <button class="delete-btn" onclick="deleteBlocklistCategory('{js_arg(cat_id)}')">Delete Category</button>
@@ -3785,7 +3882,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 
                     <div class="box">
                         <h3>🚫 Blocklist Categories (global — applies to all streams)</h3>
-                        <p class="note">Each category has its own words, timeout duration, and messages. A message matching any word in any category triggers that category's reminder → timeout escalation.</p>
+                        <p class="note">Each category has its own words, timeout duration, and messages. A message matching any word in any category triggers that category's warning → timeout escalation.</p>
                         <div id="blocklistCategories">
                             {blocklist_category_boxes}
                         </div>
@@ -3794,32 +3891,30 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 
                     <div class="box">
                         <h3>🌐 All Streams (default spam settings)</h3>
-                        <p class="note">When enabled, applies to every listening stream that doesn't have its own per-stream override below.</p>
+                        <p class="note">When enabled, applies to every listening stream that doesn't have its own per-stream override below. The two messages here are used by every stream, including ones with an override.</p>
                         <label>Enabled</label>
                         <input type="checkbox" id="allStreamsEnabled" {"checked" if all_streams_settings.get("enabled") else ""}>
                         <label>Spam threshold (repeats in a row)</label>
                         <input type="number" id="allStreamsThreshold" value="{esc(all_streams_settings.get('spam_threshold', DEFAULT_SPAM_THRESHOLD))}" min="1">
                         <label>Timeout duration (seconds)</label>
                         <input type="number" id="allStreamsDuration" value="{esc(all_streams_settings.get('timeout_seconds', DEFAULT_TIMEOUT_SECONDS))}" min="1">
-                        <label>Timeout message (use {{userName}} and {{duration}})</label>
+                        <label>Spam timeout message (use {{userName}} and {{duration}})</label>
                         <textarea id="allStreamsTimeoutMsg">{esc(all_streams_settings.get('timeout_message', DEFAULT_TIMEOUT_MESSAGE))}</textarea>
-                        <label>Reminder message (use {{userName}})</label>
-                        <textarea id="allStreamsReminderMsg">{esc(all_streams_settings.get('reminder_message', DEFAULT_REMINDER_MESSAGE))}</textarea>
+                        <label>Spam warning message (use {{userName}})</label>
+                        <textarea id="allStreamsWarningMsg">{esc(all_streams_settings.get('warning_message', all_streams_settings.get('reminder_message', DEFAULT_WARNING_MESSAGE)))}</textarea>
                         <button class="save-btn" onclick="saveAllStreamsSettings()">Save All-Streams Settings</button>
                         <button class="exc-btn" onclick="openExceptions('all_streams')">Exceptions ({len(all_streams_settings.get('exceptions') or [])})</button>
                     </div>
 
                     <div class="box">
                         <h3>📺 Per-Stream Spam Overrides</h3>
-                        <p class="note">Only currently-listening (🟢) streams are shown. A per-stream override, when enabled, takes priority over "All Streams" for that stream's spam detection.</p>
+                        <p class="note">Only currently-listening (🟢) streams are shown. A per-stream override, when enabled, takes priority over "All Streams" for that stream's spam threshold and timeout length. The warning and timeout messages always come from "All Streams" above.</p>
                         <div class="tablewrap"><table class="stk" role="table" aria-label="Per-stream spam settings">
                             <thead role="rowgroup"><tr role="row">
                                 <th role="columnheader" scope="col">Stream</th>
                                 <th role="columnheader" scope="col">Enabled</th>
                                 <th role="columnheader" scope="col">Spam threshold</th>
                                 <th role="columnheader" scope="col">Timeout duration</th>
-                                <th role="columnheader" scope="col">Timeout message</th>
-                                <th role="columnheader" scope="col">Reminder message</th>
                                 <th role="columnheader" scope="col"><span class="vh">Actions</span></th>
                             </tr></thead>
                             <tbody role="rowgroup">{stream_rows or "<tr role='row'><td role='cell' colspan='7'>No currently-listening streams.</td></tr>"}</tbody>
@@ -3854,7 +3949,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                             words: words,
                             timeout_seconds: parseInt(box.querySelector('.cat-duration').value) || {DEFAULT_TIMEOUT_SECONDS},
                             timeout_message: box.querySelector('.cat-timeout-msg').value,
-                            reminder_message: box.querySelector('.cat-reminder-msg').value
+                            warning_message: box.querySelector('.cat-warning-msg').value
                         }};
                         fetch('/api/moderation/blocklist-category', {{
                             method: 'POST',
@@ -3881,7 +3976,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                             spam_threshold: parseInt(document.getElementById('allStreamsThreshold').value) || {DEFAULT_SPAM_THRESHOLD},
                             timeout_seconds: parseInt(document.getElementById('allStreamsDuration').value) || {DEFAULT_TIMEOUT_SECONDS},
                             timeout_message: document.getElementById('allStreamsTimeoutMsg').value,
-                            reminder_message: document.getElementById('allStreamsReminderMsg').value
+                            warning_message: document.getElementById('allStreamsWarningMsg').value
                         }};
                         fetch('/api/moderation/all-streams', {{
                             method: 'POST',
@@ -3896,9 +3991,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                             video_id: videoId,
                             enabled: row.querySelector('.mod-enabled').checked,
                             spam_threshold: parseInt(row.querySelector('.mod-threshold').value) || {DEFAULT_SPAM_THRESHOLD},
-                            timeout_seconds: parseInt(row.querySelector('.mod-duration').value) || {DEFAULT_TIMEOUT_SECONDS},
-                            timeout_message: row.querySelector('.mod-timeout-msg').value,
-                            reminder_message: row.querySelector('.mod-reminder-msg').value
+                            timeout_seconds: parseInt(row.querySelector('.mod-duration').value) || {DEFAULT_TIMEOUT_SECONDS}
                         }};
                         fetch('/api/moderation/stream', {{
                             method: 'POST',
@@ -4229,7 +4322,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     "words": [],
                     "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
                     "timeout_message": DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE,
-                    "reminder_message": DEFAULT_BLOCKLIST_REMINDER_MESSAGE,
+                    "warning_message": DEFAULT_BLOCKLIST_WARNING_MESSAGE,
                     "exceptions": [],
                 }
                 save_moderation(config)
@@ -4248,7 +4341,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     "words": body.get("words", []),
                     "timeout_seconds": int(body.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)),
                     "timeout_message": body.get("timeout_message", DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE),
-                    "reminder_message": body.get("reminder_message", DEFAULT_BLOCKLIST_REMINDER_MESSAGE),
+                    "warning_message": body.get("warning_message", body.get("reminder_message", DEFAULT_BLOCKLIST_WARNING_MESSAGE)),
                     # v0.3.3.0: the form never carries the exception list, so keep the saved one.
                     "exceptions": list(config["blocklist_categories"][category_id].get("exceptions") or []),
                 }
@@ -4315,7 +4408,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "spam_threshold": int(body.get("spam_threshold", DEFAULT_SPAM_THRESHOLD)),
                 "timeout_seconds": int(body.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)),
                 "timeout_message": body.get("timeout_message", DEFAULT_TIMEOUT_MESSAGE),
-                "reminder_message": body.get("reminder_message", DEFAULT_REMINDER_MESSAGE),
+                "warning_message": body.get("warning_message", body.get("reminder_message", DEFAULT_WARNING_MESSAGE)),
             }
             save_moderation(config)
 
@@ -4339,13 +4432,12 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 return
 
             config = load_moderation()
-            existing = config.get("streams", {}).get(video_id, _default_stream_moderation())
+            # v0.3.7.1: a per-stream override only changes the threshold and the timeout length.
+            # The warning/timeout messages always come from the All-Streams settings.
             config.setdefault("streams", {})[video_id] = {
                 "enabled": bool(body.get("enabled", False)),
                 "spam_threshold": int(body.get("spam_threshold", DEFAULT_SPAM_THRESHOLD)),
                 "timeout_seconds": int(body.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)),
-                "timeout_message": body.get("timeout_message", existing.get("timeout_message", DEFAULT_TIMEOUT_MESSAGE)),
-                "reminder_message": body.get("reminder_message", existing.get("reminder_message", DEFAULT_REMINDER_MESSAGE)),
             }
             save_moderation(config)
 
@@ -5121,11 +5213,11 @@ def format_duration(seconds):
 
 
 # --- Moderation: per-stream, per-user tracking state ---
-# _recent_messages[video_id][userChannelId] -> (last_message_text, repeat_count)
+# _recent_messages[video_id][userChannelId] -> (last_message_text, repeat_count, streak_start_time)
 # _offense_counts[video_id][userChannelId]  -> number of prior offenses (for escalation)
 # _last_mod_request_time[video_id]  -> timestamp of the last "add me as mod"
 #     message sent on this stream (per-stream cooldown, not once-ever).
-# _last_mod_owner_reminder_time[video_id] -> timestamp of the last reminder
+# _last_mod_owner_warning_time[video_id] -> timestamp of the last warning
 #     sent to a moderator/owner on this stream (per-stream cooldown).
 # _recently_timed_out[video_id][userChannelId] -> timestamp of the last
 #     successful timeout for this user on this stream. Messages that were
@@ -5135,13 +5227,13 @@ def format_duration(seconds):
 #     point of view, just from the perspective of NEW messages arriving.
 #     This buffer makes the bot itself skip anything from that user for a
 #     short window right after a timeout, so a burst of messages sent all
-#     at once can't cycle through reminder->timeout->reset several times
+#     at once can't cycle through warning->timeout->reset several times
 #     in a single batch and fire multiple real liveChatBans() calls for
 #     what was really only ever one spam burst.
 _recent_messages = {}
 _offense_counts = {}
 _last_mod_request_time = {}
-_last_mod_owner_reminder_time = {}
+_last_mod_owner_warning_time = {}
 _recently_timed_out = {}
 _moderation_state_lock = threading.Lock()
 
@@ -5171,7 +5263,7 @@ def prune_moderation_state(now=None):
     if now is None:
         now = time.time()
     tables = (_recent_messages, _offense_counts, _recently_timed_out,
-              _last_mod_owner_reminder_time, _last_mod_request_time)
+              _last_mod_owner_warning_time, _last_mod_request_time)
     pruned = 0
     with active_streams_lock:
         active = set(active_stream_ids)
@@ -5218,7 +5310,7 @@ def clear_stream_state(video_id):
     _forget_live_chat_id(video_id)
     with _moderation_state_lock:
         for table in (_recent_messages, _offense_counts, _recently_timed_out,
-                      _last_mod_owner_reminder_time, _last_mod_request_time):
+                      _last_mod_owner_warning_time, _last_mod_request_time):
             table.pop(video_id, None)
         _moderation_idle_since.pop(video_id, None)
     _clear_quiz_state(video_id)
@@ -5242,22 +5334,22 @@ def _send_mod_request(video_id, liveChatId, stream_name):
         sendReplyToLiveChat(liveChatId, MOD_REQUEST_MESSAGE, stream_name=stream_name)
 
 
-def _send_mod_owner_reminder(video_id, liveChatId, stream_name, reminder_msg):
+def _send_mod_owner_warning(video_id, liveChatId, stream_name, warning_msg):
     """
-    Sends a reminder to a moderator/owner who triggered a violation, at
+    Sends a warning to a moderator/owner who triggered a violation, at
     most once per MOD_MESSAGE_COOLDOWN_SECONDS per stream — same cooldown
     treatment as the mod-request message, so repeated mod/owner violations
     (or several different mods in quick succession) don't flood the chat.
     """
     now = time.time()
     with _moderation_state_lock:
-        last_sent = _last_mod_owner_reminder_time.get(video_id, 0)
+        last_sent = _last_mod_owner_warning_time.get(video_id, 0)
         on_cooldown = (now - last_sent) < MOD_MESSAGE_COOLDOWN_SECONDS
         if not on_cooldown:
-            _last_mod_owner_reminder_time[video_id] = now
+            _last_mod_owner_warning_time[video_id] = now
 
     if not on_cooldown:
-        sendReplyToLiveChat(liveChatId, reminder_msg, stream_name=stream_name)
+        sendReplyToLiveChat(liveChatId, warning_msg, stream_name=stream_name)
 
 
 def run_moderation_check(video_id, stream_name, liveChatId, userName, userChannelId, message_text, is_moderator, is_owner, recent_messages_unused=None):
@@ -5265,7 +5357,7 @@ def run_moderation_check(video_id, stream_name, liveChatId, userName, userChanne
     Checks a single chat message against active moderation settings for
     this stream: spam-repeat (per-stream settings) and blocklist categories
     (global, independent of the per-stream enabled toggle). Applies the
-    reminder/timeout escalation using whichever violation type's own
+    warning/timeout escalation using whichever violation type's own
     duration and message templates apply. Called on every chat message,
     not just bot commands.
     """
@@ -5273,7 +5365,7 @@ def run_moderation_check(video_id, stream_name, liveChatId, userName, userChanne
     # a user sent within the same second or two — all handed to this
     # function one after another, with no gap for YouTube's actual ban to
     # have taken effect yet. Without this check, that whole backlog could
-    # cycle through reminder -> timeout -> reset multiple times per batch,
+    # cycle through warning -> timeout -> reset multiple times per batch,
     # firing several real liveChatBans() calls for one spam burst. Skip
     # anyone timed out in roughly the last POST_TIMEOUT_SKIP_SECONDS —
     # YouTube's own ban already silences them for the real duration; this
@@ -5307,19 +5399,23 @@ def run_moderation_check(video_id, stream_name, liveChatId, userName, userChanne
         # from whatever they sent before it.
         is_command_message = lower_msg.startswith("!")
 
+        # v0.3.7.1: a streak only counts while ALL its repeats fall inside SPAM_WINDOW_SECONDS, measured
+        # from its first message. An old "hi" no longer makes a "hi" an hour later the third in a row.
+        now_ts = time.time()
         with _moderation_state_lock:
             stream_recent = _recent_messages.setdefault(video_id, {})
-            last_text, repeat_count = stream_recent.get(userChannelId, (None, 0))
+            last_text, repeat_count, streak_start = stream_recent.get(userChannelId, (None, 0, 0.0))
 
             if is_command_message:
                 repeat_count = 0
-                stream_recent[userChannelId] = (None, 0)
+                stream_recent[userChannelId] = (None, 0, now_ts)
             else:
-                if lower_msg == last_text:
+                if lower_msg == last_text and now_ts - streak_start <= SPAM_WINDOW_SECONDS:
                     repeat_count += 1
                 else:
                     repeat_count = 1
-                stream_recent[userChannelId] = (lower_msg, repeat_count)
+                    streak_start = now_ts
+                stream_recent[userChannelId] = (lower_msg, repeat_count, streak_start)
 
         if not is_command_message:
             spam_threshold = spam_settings.get("spam_threshold", DEFAULT_SPAM_THRESHOLD)
@@ -5334,27 +5430,30 @@ def run_moderation_check(video_id, stream_name, liveChatId, userName, userChanne
     if matched_category is not None:
         duration_seconds = matched_category.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
         timeout_template = matched_category.get("timeout_message", DEFAULT_BLOCKLIST_TIMEOUT_MESSAGE)
-        reminder_template = matched_category.get("reminder_message", DEFAULT_BLOCKLIST_REMINDER_MESSAGE)
+        warning_template = matched_category.get("warning_message", matched_category.get("reminder_message", DEFAULT_BLOCKLIST_WARNING_MESSAGE))
     else:
         duration_seconds = spam_settings.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
-        timeout_template = spam_settings.get("timeout_message", DEFAULT_TIMEOUT_MESSAGE)
-        reminder_template = spam_settings.get("reminder_message", DEFAULT_REMINDER_MESSAGE)
+        # v0.3.7.1: the spam messages always come from the All-Streams settings (an override only changes
+        # the threshold and timeout length). Old files that still say "reminder_message" are read too.
+        all_cfg = config.get("all_streams") or {}
+        timeout_template = all_cfg.get("timeout_message", DEFAULT_TIMEOUT_MESSAGE)
+        warning_template = all_cfg.get("warning_message", all_cfg.get("reminder_message", DEFAULT_WARNING_MESSAGE))
 
-    # --- Moderator/owner: reminder only (cooldown-limited), never escalates to a real timeout ---
+    # --- Moderator/owner: warning only (cooldown-limited), never escalates to a real timeout ---
     if is_moderator or is_owner:
-        reminder_msg = reminder_template.format(userName=userName)
-        _send_mod_owner_reminder(video_id, liveChatId, stream_name, reminder_msg)
+        warning_msg = warning_template.format(userName=userName)
+        _send_mod_owner_warning(video_id, liveChatId, stream_name, warning_msg)
         return
 
-    # --- Regular viewer: 1st offense = reminder, 2nd offense = real timeout ---
+    # --- Regular viewer: 1st offense = warning, 2nd offense = real timeout ---
     with _moderation_state_lock:
         stream_offenses = _offense_counts.setdefault(video_id, {})
         offense_count = stream_offenses.get(userChannelId, 0) + 1
         stream_offenses[userChannelId] = offense_count
 
     if offense_count == 1:
-        reminder_msg = reminder_template.format(userName=userName)
-        sendReplyToLiveChat(liveChatId, reminder_msg, stream_name=stream_name)
+        warning_msg = warning_template.format(userName=userName)
+        sendReplyToLiveChat(liveChatId, warning_msg, stream_name=stream_name)
         return
 
     # 2nd (or later) offense — attempt an actual timeout.
@@ -5383,7 +5482,7 @@ def run_moderation_check(video_id, stream_name, liveChatId, userName, userChanne
         # immediately re-trigger the moment they're allowed back, and
         # record when this happened so any remaining messages from this
         # user still left in the current batch get skipped instead of
-        # re-triggering another full reminder->timeout cycle.
+        # re-triggering another full warning->timeout cycle.
         with _moderation_state_lock:
             _offense_counts.setdefault(video_id, {})[userChannelId] = 0
             _recently_timed_out.setdefault(video_id, {})[userChannelId] = time.time()
@@ -5566,9 +5665,9 @@ def _award_quiz_coins(userName, userChannelId):
         coins = load_coins()
         user_key = make_user_key(userName, userChannelId)
         record = get_user_record(coins, user_key, display_name=userName)
-        record['balance'] += QUIZ_REWARD
+        _change_balance(record, QUIZ_REWARD)
         save_coins(coins)
-        return record['balance']
+        return _show_balance(record)
 
 
 def handle_quiz_answer(userName, userChannelId, lower_msg, liveChatId, last_reply_time, COOLDOWN_SECONDS, stream_name, video_id):
@@ -5841,7 +5940,7 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
             user_key = make_user_key(userName, userChannelId)
             record = get_user_record(coins, user_key, display_name=userName)
             save_coins(coins)  # Persist in case this created a brand-new user record
-            balance = record['balance']
+            balance = _show_balance(record)
         sendReplyToLiveChat(liveChatId, f"{userName} has {balance} NeilCoins.", stream_name=stream_name)
         return time.time()
 
@@ -5864,19 +5963,19 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
             user_key = make_user_key(userName, userChannelId)
             record = get_user_record(coins, user_key, display_name=userName)
 
-            if record['balance'] == 0:
+            if _balance(record) == 0:
                 if record.get('resetcoins_uses', 0) < RESETCOINS_MAX_USES:
                     reply = f"{userName}, you have 0 NeilCoins — use !resetcoins to get some back, or try !quiz to earn more."
                 else:
                     reply = f"{userName}, you have 0 NeilCoins and no !resetcoins left — wait for someone to !giftcoins you, or try !quiz to earn some."
-            elif bet > record['balance']:
-                reply = f"{userName} You only have {record['balance']} NeilCoins — can't bet {bet}!"
+            elif bet > _balance(record):
+                reply = f"{userName} You only have {_show_balance(record)} NeilCoins — can't bet {bet}!"
             elif random.choice([True, False]):
-                record['balance'] += bet
-                reply = f"🎉 {userName} gambled {bet} and WON! New balance: {record['balance']} NeilCoins."
+                _change_balance(record, bet)
+                reply = f"🎉 {userName} gambled {bet} and WON! New balance: {_show_balance(record)} NeilCoins."
             else:
-                record['balance'] -= bet
-                reply = f"💀 {userName} gambled {bet} and LOST! New balance: {record['balance']} NeilCoins."
+                _change_balance(record, -bet)
+                reply = f"💀 {userName} gambled {bet} and LOST! New balance: {_show_balance(record)} NeilCoins."
             save_coins(coins)
 
         sendReplyToLiveChat(liveChatId, reply, stream_name=stream_name)
@@ -5920,22 +6019,22 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
                     target_key = key
                     break
 
-            if sender_record['balance'] == 0:
+            if _balance(sender_record) == 0:
                 if sender_record.get('resetcoins_uses', 0) < RESETCOINS_MAX_USES:
                     reply = f"{userName}, you have 0 NeilCoins — use !resetcoins to get some back, or try !quiz to earn more."
                 else:
                     reply = f"{userName}, you have 0 NeilCoins and no !resetcoins left — wait for someone to !giftcoins you, or try !quiz to earn some."
                 save_coins(coins)
-            elif gift_amount > sender_record['balance']:
-                reply = f"{userName} You only have {sender_record['balance']} NeilCoins — can't gift {gift_amount}!"
+            elif gift_amount > _balance(sender_record):
+                reply = f"{userName} You only have {_show_balance(sender_record)} NeilCoins — can't gift {gift_amount}!"
                 save_coins(coins)
             elif target_key is None:
                 reply = f"{userName} Couldn't find a user named '{target_raw}'. They must send !gamble or !coins first!"
                 save_coins(coins)
             else:
                 target_record = coins[target_key]
-                sender_record['balance'] -= gift_amount     # both sides change in one atomic step
-                target_record['balance'] += gift_amount
+                _change_balance(sender_record, -gift_amount)   # both sides change in one atomic step
+                _change_balance(target_record, gift_amount)
                 save_coins(coins)
                 reply = f"🎁 {userName} gifted {gift_amount} NeilCoins to {target_record['name']}!"
 
@@ -5948,15 +6047,15 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
             user_key = make_user_key(userName, userChannelId)
             record = get_user_record(coins, user_key)
 
-            if record['balance'] != 0:
-                reply = f"{userName} !resetcoins only works when your balance is exactly 0 (you have {record['balance']})."
+            if _balance(record) != 0:
+                reply = f"{userName} !resetcoins only works when your balance is exactly 0 (you have {_show_balance(record)})."
             elif record.get('resetcoins_uses', 0) >= RESETCOINS_MAX_USES:
                 reply = f"{userName} You've already used !resetcoins {RESETCOINS_MAX_USES} times — no more resets for you!"
             else:
-                record['balance'] += RESETCOINS_GRANT
+                _change_balance(record, RESETCOINS_GRANT)
                 record['resetcoins_uses'] = record.get('resetcoins_uses', 0) + 1
                 uses_left = RESETCOINS_MAX_USES - record['resetcoins_uses']
-                reply = f"{userName} got +{RESETCOINS_GRANT} NeilCoins! Balance: {record['balance']} ({uses_left} reset(s) left)."
+                reply = f"{userName} got +{RESETCOINS_GRANT} NeilCoins! Balance: {_show_balance(record)} ({uses_left} reset(s) left)."
             save_coins(coins)
 
         sendReplyToLiveChat(liveChatId, reply, stream_name=stream_name)
@@ -5968,17 +6067,17 @@ def process_command(userName, userChannelId, message_text, liveChatId, last_repl
             user_key = make_user_key(userName, userChannelId)
             record = get_user_record(coins, user_key, display_name=userName)
 
-            if record['balance'] > ANGRYREVERTICAL_PENALTY:
-                record['balance'] -= ANGRYREVERTICAL_PENALTY
+            if _balance(record) > ANGRYREVERTICAL_PENALTY:
+                _change_balance(record, -ANGRYREVERTICAL_PENALTY)
                 reply = (
                     f"dawg WHO said “angryrevertical” 😭✌️🥀 was it {userName}!? "
                     f"That's it, imma lose {ANGRYREVERTICAL_PENALTY:,} NeilCoins. "
-                    f"New balance: {record['balance']}"
+                    f"New balance: {_show_balance(record)}"
                 )
             else:
                 reply = (
                     f"dawg WHO said “angryrevertical” 😭✌️🥀 was it {userName}!? "
-                    f"Wait, u have {record['balance']} NeilCoins???? "
+                    f"Wait, u have {_show_balance(record)} NeilCoins???? "
                     f"Ohhh, I won't lose {ANGRYREVERTICAL_PENALTY:,} NeilCoins for now"
                 )
             save_coins(coins)   # also persists a brand-new user record
@@ -6356,7 +6455,7 @@ def _listen_to_stream_impl(stream_id, stream_name, stop_flag, generation):
                         if outcome == "quota":
                             add_log(f"All API clients are out of quota for '{stream_name}' — switching to API fallback, which handles the quota-reset wait.")
                         else:
-                            add_log(f"ThemeMasterChat keeps failing for '{stream_name}' although the live chat is readable ({probe_cycles} failed cycles) — switching to API polling fallback.")
+                            add_log(f"ThemeMasterChat keeps failing for '{stream_name}' and the live chat probes could not confirm the chat ({probe_cycles} failed cycles) — switching to API polling fallback.")
                         use_api_fallback = True
                         next_page_token = None
                         last_thememasterchat_retry = time.time()
@@ -7773,11 +7872,52 @@ def monitor_status_snapshot():
     }
 
 
+def _remove_running_marker():
+    try:
+        os.remove(RUNNING_MARKER_FILE)
+    except OSError:
+        pass
+
+
+def startup_crash_report():
+    """v0.3.7.1: say in the Logs tab how the previous run ended, then mark this run as running."""
+    if PREVIOUS_RUN_CRASHED:
+        add_log(f"⚠️ The previous run ended in a crash. Details are saved in {CRASH_FILE}.")
+    elif PREVIOUS_RUN_UNCLEAN:
+        add_log("⚠️ The previous run did not exit cleanly (it may have been killed or lost power).")
+    if _crash_file_handle is None:
+        add_log(f"Crash diagnostics could not start, so crashes will not be written to {CRASH_FILE}.")
+    try:
+        with open(RUNNING_MARKER_FILE, "w", encoding="utf-8") as f:
+            f.write(f"pid {os.getpid()} started {int(time.time())}\n")
+        atexit.register(_remove_running_marker)
+    except OSError as e:
+        add_log(f"Could not write {RUNNING_MARKER_FILE}: {e}")
+
+
+def _handle_sigterm(signum, frame):
+    # Handled like Ctrl+C / the panel's Stop button, so the normal shutdown path and every atexit hook
+    # (quota counts, GitHub backups, logs) run before the process ends.
+    raise KeyboardInterrupt
+
+
+def install_sigterm_handler():
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError):
+        pass   # not the main thread, or the platform has no SIGTERM
+
+
 def main():
     """Load saved streams on startup and start a listener for each."""
     add_log("=" * 60)
     add_log("🤖 YouTube Bot Starting...")
     add_log("=" * 60)
+
+    install_sigterm_handler()   # v0.3.7.1
+    startup_crash_report()      # v0.3.7.1
+    if not ADMIN_PASSWORD:      # v0.3.7.1: was a console-only print, which a cleared console loses
+        add_log("⚠️ ADMIN_PASSWORD is not set: sudo mode is OFF, so /channels + /live + /moderation are OPEN to anyone who can reach the dashboard. Set ADMIN_PASSWORD to require a password.")
 
     quota_start()   # v0.3.6.0: load today's quota counts and start the saver / file watcher
     chatmbr_startup_notice()   # v0.3.7.0

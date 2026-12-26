@@ -87,8 +87,21 @@ Copy `.env.example` to `.env` and uncomment what you need. Useful ones:
 | `CHAT_LINK_BASE_URL` | Public address of your dashboard, used for the `!commands` and `!leaderboard` chat links (off until set) |
 | `BOT_NAME` | Name shown on the dashboard (default: YouTube Livestream Bot) |
 | `BLOCKED_BOTS_EXTRA` | More chat bots to ignore, comma-separated. Already ignored: nightbot, streamelements, streamlabs, botrix |
+| `SPAM_WINDOW_SECONDS` | Repeats of the same message only count as spam within this many seconds (default 60) |
 | `UPDATE_CHECK` | Set to `0` to turn off the update check |
 | `ADMIN_PASSWORD` | Password for editing in the dashboard |
+
+---
+
+## Infinite NeilCoins
+
+Stop the bot, set a user's `"balance": "infinity"` in the coins JSON (also in the GitHub copy if you sync it), then start the bot. Their balance shows as ∞, never changes, and they can gift any amount.
+
+## If the bot crashes without a traceback
+
+A crash in native code (exit code `139`, "Segmentation fault") ends Python instantly, so no traceback can print. When that happens the bot writes the Python stack of every thread to `crash_traces.txt`, with a header line for each start, so the last entry under a header belongs to that run. At the next start the Logs tab says "The previous run ended in a crash". The file is not committed to GitHub.
+
+A kill for running out of memory (exit code `137`) can't be recorded. In that case the Logs tab says the previous run "did not exit cleanly".
 
 ---
 
